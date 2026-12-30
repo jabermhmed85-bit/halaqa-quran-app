@@ -1,5 +1,20 @@
 const express = require('express');
-const { db, createNotification } = require('./db');
+const { db } = require('./db');
+const {
+  createNotification,
+  getNotificationSettings,
+  updateNotificationSettings,
+  queueWhatsAppDelivery,
+  retryDelivery,
+  notifyAdministration,
+  notifyTeachers,
+  handleInboundWhatsAppMessage,
+  hashPayload,
+  normalizeWhatsAppPhone,
+  startNotificationScheduler,
+} = require('./whatsapp-notifications');
+
+startNotificationScheduler();
 const {
   hashPassword,
   verifyPassword,
@@ -57,27 +72,65 @@ function inClause(ids) {
   return { sql: `(${ids.map(() => '?').join(',')})`, params: ids };
 }
 
-function notifyStudentAndParent(studentId, title, body, category) {
+function notifyStudentAndParent(studentId, title, body, category, options = {}) {
   const student = db
     .prepare(`SELECT full_name, user_id, parent_id FROM students WHERE id = ?`)
     .get(studentId);
   if (!student) return;
-  if (student.user_id) createNotification(student.user_id, title, body, category);
-  if (student.parent_id) createNotification(student.parent_id, title, body, category);
+  if (student.user_id) {
+    createNotification(student.user_id, title, body, category, {
+      ...options,
+      role: 'student',
+      studentId,
+      dedupeKey: options.dedupeKey ? `${options.dedupeKey}:student` : undefined,
+    });
+  }
+  if (student.parent_id) {
+    createNotification(student.parent_id, title, body, category, {
+      ...options,
+      role: 'parent',
+      studentId,
+      dedupeKey: options.dedupeKey ? `${options.dedupeKey}:parent` : undefined,
+    });
+  } else if (options.notifyGuardianWithoutAccount) {
+    queueWhatsAppDelivery({
+      role: 'parent',
+      studentId,
+      title,
+      body,
+      category,
+      eventType: options.eventType || category,
+      idempotencyKey: options.dedupeKey ? `wa:guardian:${studentId}:${options.dedupeKey}` : undefined,
+      isCorrection: options.isCorrection,
+      aggregate: options.aggregate,
+      documentUrl: options.documentUrl,
+    });
+  }
 }
 
 function notifyStudent(studentId, title, body, category, options = {}) {
   const student = db
     .prepare(`SELECT full_name, user_id FROM students WHERE id = ?`)
     .get(studentId);
-  if (student?.user_id) createNotification(student.user_id, title, body, category, options);
+  if (student?.user_id) createNotification(student.user_id, title, body, category, { ...options, role: 'student', studentId });
 }
 
 function notifyParent(studentId, title, body, category, options = {}) {
   const student = db
     .prepare(`SELECT full_name, parent_id FROM students WHERE id = ?`)
     .get(studentId);
-  if (student?.parent_id) createNotification(student.parent_id, title, body, category, options);
+  if (student?.parent_id) {
+    createNotification(student.parent_id, title, body, category, { ...options, role: 'parent', studentId });
+  } else if (options.notifyGuardianWithoutAccount) {
+    queueWhatsAppDelivery({
+      role: 'parent', studentId, title, body, category,
+      eventType: options.eventType || category,
+      idempotencyKey: options.dedupeKey ? `wa:guardian:${studentId}:${options.dedupeKey}` : undefined,
+      isCorrection: options.isCorrection,
+      aggregate: options.aggregate,
+      documentUrl: options.documentUrl,
+    });
+  }
 }
 
 // ==========================================
@@ -514,6 +567,7 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
     level,
     circle_id,
     parent_id,
+    user_id,
     guardian_name,
     guardian_phone,
     total_juz_memorized,
@@ -525,9 +579,9 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
   const result = db
     .prepare(
       `INSERT INTO students (
-        full_name, age, level, circle_id, parent_id, guardian_name, guardian_phone,
+        full_name, age, level, circle_id, parent_id, user_id, guardian_name, guardian_phone,
         total_juz_memorized, current_surah, current_ayah, notes, joined_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       String(full_name).trim(),
@@ -535,6 +589,7 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
       level || 'مبتدئ',
       circle_id ? Number(circle_id) : null,
       parent_id ? Number(parent_id) : null,
+      user_id ? Number(user_id) : null,
       guardian_name || '',
       guardian_phone || '',
       Number(total_juz_memorized) || 0,
@@ -555,7 +610,7 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
   const b = req.body || {};
   db.prepare(
     `UPDATE students
-     SET full_name = ?, age = ?, level = ?, circle_id = ?, parent_id = ?,
+     SET full_name = ?, age = ?, level = ?, circle_id = ?, parent_id = ?, user_id = ?,
          guardian_name = ?, guardian_phone = ?, total_juz_memorized = ?,
          current_surah = ?, current_ayah = ?, points = ?, notes = ?
      WHERE id = ?`
@@ -565,6 +620,7 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
     b.level ?? existing.level,
     b.circle_id !== undefined ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id,
     b.parent_id !== undefined ? (b.parent_id ? Number(b.parent_id) : null) : existing.parent_id,
+    b.user_id !== undefined ? (b.user_id ? Number(b.user_id) : null) : existing.user_id,
     b.guardian_name ?? existing.guardian_name,
     b.guardian_phone ?? existing.guardian_phone,
     b.total_juz_memorized !== undefined ? Number(b.total_juz_memorized) : existing.total_juz_memorized,
@@ -582,6 +638,161 @@ router.delete('/students/:id', requireAuth, requireRole('teacher'), (req, res) =
   if (!existing) return res.status(404).json({ error: 'الطالب غير موجود' });
   db.prepare(`DELETE FROM students WHERE id = ?`).run(req.params.id);
   res.json({ ok: true });
+});
+
+
+// ==========================================
+// FOLLOW-UP (حفظ المتابعة المتكاملة وإشعار واحد مجمّع)
+// ==========================================
+
+router.post('/followups', requireAuth, requireRole('teacher'), (req, res) => {
+  const body = req.body || {};
+  const studentId = Number(body.student_id);
+  const date = String(body.date || getToday());
+  const student = db.prepare(
+    `SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`
+  ).get(studentId);
+  if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'التاريخ غير صحيح' });
+
+  const attendanceStatus = body.attendance_status || body.attendance?.status || '';
+  const attendanceNote = String(body.attendance_note || body.attendance?.note || '').trim();
+  const statusLabels = { present: 'حاضر', absent: 'غائب', late: 'متأخر', excused: 'مستأذن بعذر' };
+  if (attendanceStatus && !statusLabels[attendanceStatus]) {
+    return res.status(400).json({ error: 'حالة الحضور غير صحيحة' });
+  }
+  const hifz = body.hifz && typeof body.hifz === 'object' ? body.hifz : {};
+  const revision = body.revision && typeof body.revision === 'object' ? body.revision : {};
+  const gradeLabels = { excellent: 'ممتاز', very_good: 'جيد جداً', good: 'جيد', needs_review: 'يحتاج إعادة' };
+  const normalizePart = (part) => ({
+    status: part.status || (part.surah_name ? 'done' : ''),
+    surah_number: Number(part.surah_number) || 1,
+    surah_name: String(part.surah_name || '').trim(),
+    ayah_from: Number(part.ayah_from) || null,
+    ayah_to: Number(part.ayah_to) || null,
+    grade: gradeLabels[part.grade] ? part.grade : 'excellent',
+    score: part.score === undefined ? 95 : Math.min(100, Math.max(0, Number(part.score) || 0)),
+    notes: String(part.notes || '').trim(),
+  });
+  const hifzPart = normalizePart(hifz);
+  const revisionPart = normalizePart(revision);
+  for (const part of [hifzPart, revisionPart]) {
+    if (part.status === 'done' && (!part.surah_name || !part.ayah_from || !part.ayah_to || part.ayah_to < part.ayah_from)) {
+      return res.status(400).json({ error: 'يرجى إدخال السورة ونطاق الآيات للمقدار المنجز' });
+    }
+  }
+  if (!attendanceStatus && !hifzPart.status && !revisionPart.status && !String(body.notes || '').trim()) {
+    return res.status(400).json({ error: 'لا توجد متابعة لحفظها' });
+  }
+
+  const payload = { studentId, date, attendanceStatus, attendanceNote, hifzPart, revisionPart, notes: String(body.notes || '').trim() };
+  const payloadHash = hashPayload(payload);
+  const clientKey = String(req.headers['idempotency-key'] || body.idempotency_key || '').trim();
+  const idempotencyKey = clientKey ? `followup:${clientKey}` : `followup:${studentId}:${date}:${payloadHash}`;
+  const existingSubmission = db.prepare(`SELECT * FROM followup_submissions WHERE idempotency_key = ?`).get(idempotencyKey);
+  if (existingSubmission) {
+    return res.json({ ...JSON.parse(existingSubmission.result_json || '{}'), duplicate: true });
+  }
+  const previousSubmission = db.prepare(
+    `SELECT * FROM followup_submissions WHERE student_id = ? AND date = ? ORDER BY id DESC LIMIT 1`
+  ).get(studentId, date);
+  const isCorrection = Boolean(previousSubmission && previousSubmission.payload_hash !== payloadHash);
+  const previousAttendance = db.prepare(`SELECT * FROM attendance WHERE student_id = ? AND date = ?`).get(studentId, date);
+  const createdRecitationIds = [];
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (attendanceStatus && student.circle_id) {
+      db.prepare(
+        `INSERT INTO attendance (circle_id, student_id, date, status, note, recorded_by)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(student_id, date) DO UPDATE SET
+           status = excluded.status, note = excluded.note,
+           circle_id = excluded.circle_id, recorded_by = excluded.recorded_by`
+      ).run(student.circle_id, studentId, date, attendanceStatus, attendanceNote, req.user.id);
+      if (attendanceStatus === 'present' && previousAttendance?.status !== 'present') {
+        db.prepare(`UPDATE students SET points = points + 2 WHERE id = ?`).run(studentId);
+      }
+    }
+    const insertRecitation = (part, type) => {
+      if (part.status !== 'done') return;
+      const result = db.prepare(
+        `INSERT INTO recitations
+          (student_id, circle_id, date, type, surah_number, surah_name, ayah_from, ayah_to,
+           grade, score, mistakes_count, hesitations_count, notes, recorded_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)`
+      ).run(studentId, student.circle_id, date, type, part.surah_number, part.surah_name,
+        part.ayah_from, part.ayah_to, part.grade, part.score, part.notes, req.user.id);
+      createdRecitationIds.push(Number(result.lastInsertRowid));
+      const points = { excellent: 15, very_good: 10, good: 6, needs_review: 2 }[part.grade];
+      if (type === 'hifz') {
+        db.prepare(`UPDATE students SET current_surah = ?, current_ayah = ?, points = points + ? WHERE id = ?`)
+          .run(part.surah_name, part.ayah_to, points, studentId);
+      } else {
+        db.prepare(`UPDATE students SET points = points + ? WHERE id = ?`).run(points, studentId);
+      }
+    };
+    insertRecitation(hifzPart, 'hifz');
+    insertRecitation(revisionPart, revision.type === 'revision_far' ? 'revision_far' : 'revision_near');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+
+  const amount = (part) => part.surah_name ? `${part.surah_name} (${part.ayah_from}-${part.ayah_to})` : '—';
+  const lines = [];
+  if (attendanceStatus) lines.push(`- الحضور: ${statusLabels[attendanceStatus]}${attendanceNote ? ` (${attendanceNote})` : ''}.`);
+  if (hifzPart.status) {
+    lines.push(hifzPart.status === 'done'
+      ? `- الحفظ: تم التسميع.\n- الحفظ الجديد: ${amount(hifzPart)}.\n- تقييم الحفظ: ${gradeLabels[hifzPart.grade]} (${hifzPart.score}%).`
+      : '- الحفظ: لم يتم التسميع.');
+  }
+  if (revisionPart.status) {
+    lines.push(revisionPart.status === 'done'
+      ? `- المراجعة: تمت.\n- مقدار المراجعة: ${amount(revisionPart)}.\n- تقييم المراجعة: ${gradeLabels[revisionPart.grade]} (${revisionPart.score}%).`
+      : '- المراجعة: لم تتم.');
+  }
+  const notes = [hifzPart.notes, revisionPart.notes, payload.notes].filter(Boolean).join(' ');
+  if (notes) lines.push(`- ملاحظات وتوجيهات: ${notes}`);
+  lines.push(`- الحلقة: ${student.circle_name || '—'}.`);
+  lines.push(`- التاريخ: ${date}.`);
+
+  const dedupeKey = `followup:${studentId}:${date}:${payloadHash}`;
+  notifyParent(
+    studentId,
+    isCorrection ? `تصحيح متابعة ${student.full_name}` : `متابعة ${student.full_name} اليوم`,
+    `السلام عليكم ورحمة الله وبركاته.\n\nولي أمر الطالب: ${student.full_name}\n\n${isCorrection ? 'تم تصحيح متابعة ابنكم:' : 'تم تسجيل متابعة ابنكم اليوم:'}\n${lines.join('\n')}\n\nنسأل الله له التوفيق والنجاح.`,
+    'followup',
+    { dedupeKey: `${dedupeKey}:parent`, eventType: isCorrection ? 'followup_correction' : 'followup', isCorrection, notifyGuardianWithoutAccount: true }
+  );
+  notifyStudent(
+    studentId,
+    isCorrection ? 'تصحيح متابعتك اليوم' : 'متابعتك اليوم',
+    `السلام عليكم ورحمة الله وبركاته.\n${lines.join('\n')}\nنسأل الله لك التوفيق والنجاح.`,
+    'followup',
+    { dedupeKey: `${dedupeKey}:student`, eventType: isCorrection ? 'followup_correction' : 'followup', isCorrection }
+  );
+
+  if (attendanceStatus === 'absent') {
+    const threshold = getNotificationSettings().repeated_absence_threshold;
+    const absences = db.prepare(
+      `SELECT COUNT(*) AS cnt FROM attendance WHERE student_id = ? AND status = 'absent' AND date >= date(?, '-30 days')`
+    ).get(studentId, date).cnt;
+    if (absences >= threshold) {
+      notifyAdministration('غياب متكرر يحتاج متابعة',
+        `سجل الطالب ${student.full_name} ${absences} غيابات خلال آخر 30 يوماً في حلقة ${student.circle_name || '—'}.`,
+        { dedupeKey: `repeated-absence:${studentId}:${date}:${absences}`, eventType: 'repeated_absence', studentId, excludeUserId: req.user.id });
+    }
+  }
+
+  const result = { ok: true, student_id: studentId, date, recitation_ids: createdRecitationIds, correction: isCorrection };
+  db.prepare(
+    `INSERT OR IGNORE INTO followup_submissions
+      (idempotency_key, student_id, date, payload_hash, result_json, created_by)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(idempotencyKey, studentId, date, payloadHash, JSON.stringify(result), req.user.id);
+  res.status(201).json(result);
 });
 
 // ==========================================
@@ -622,89 +833,71 @@ router.post('/attendance/bulk', requireAuth, requireRole('teacher'), (req, res) 
   if (!Array.isArray(records) || !records.length) {
     return res.status(400).json({ error: 'لا توجد سجلات حضور لحفظها' });
   }
-  const upsert = db.prepare(
-    `INSERT INTO attendance (circle_id, student_id, date, status, note, recorded_by)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(student_id, date) DO UPDATE SET
-       status = excluded.status,
-       note = excluded.note,
-       circle_id = excluded.circle_id,
-       recorded_by = excluded.recorded_by`
-  );
-
-  const statusLabels = {
-    present: 'حاضر',
-    absent: 'غائب',
-    late: 'متأخر',
-    excused: 'بعذر',
-  };
+  const statusLabels = { present: 'حاضر', absent: 'غائب', late: 'متأخر', excused: 'مستأذن بعذر' };
+  const clientKey = String(req.headers['idempotency-key'] || req.body?.idempotency_key || '').trim();
+  let saved = 0;
 
   records.forEach((rec) => {
     if (!rec.student_id || !statusLabels[rec.status]) return;
-    const student = db.prepare(`SELECT id, full_name, circle_id, parent_id, user_id FROM students WHERE id = ?`).get(rec.student_id);
+    const student = db.prepare(
+      `SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`
+    ).get(rec.student_id);
     if (!student) return;
     const cid = rec.circle_id || student.circle_id;
     if (!cid) return;
-    upsert.run(cid, student.id, targetDate, rec.status, rec.note || '', req.user.id);
-
-    if (rec.status === 'present') {
+    const previous = db.prepare(`SELECT * FROM attendance WHERE student_id = ? AND date = ?`).get(student.id, targetDate);
+    const changed = previous && (previous.status !== rec.status || String(previous.note || '') !== String(rec.note || ''));
+    db.prepare(
+      `INSERT INTO attendance (circle_id, student_id, date, status, note, recorded_by)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(student_id, date) DO UPDATE SET
+         status = excluded.status, note = excluded.note,
+         circle_id = excluded.circle_id, recorded_by = excluded.recorded_by`
+    ).run(cid, student.id, targetDate, rec.status, rec.note || '', req.user.id);
+    saved += 1;
+    if (rec.status === 'present' && previous?.status !== 'present') {
       db.prepare(`UPDATE students SET points = points + 2 WHERE id = ?`).run(student.id);
-      notifyParent(
-        student.id,
-        `حضر ابنك ${student.full_name} اليوم`,
-        `تم تسجيل حضور ${student.full_name} في الحلقة بتاريخ ${targetDate}.`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:present:${targetDate}` }
-      );
-      notifyStudent(
-        student.id,
-        'حافظت على انتظامك في الحضور',
-        `بارك الله فيك، تم تسجيل حضورك في الحلقة بتاريخ ${targetDate}.`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:student-present:${targetDate}` }
-      );
-    } else if (rec.status === 'absent') {
-      notifyParent(
-        student.id,
-        `نحيطك علماً بأن ابنك ${student.full_name} غائب اليوم`,
-        `تم تسجيل غياب ${student.full_name} بتاريخ ${targetDate}.${rec.note ? ` الملاحظة: ${rec.note}` : ''}`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:absent:${targetDate}` }
-      );
-      notifyStudent(
-        student.id,
-        'تنبيه غياب من الحلقة',
-        `تم تسجيل غيابك بتاريخ ${targetDate}. يرجى الالتزام بالحضور في المواعيد القادمة.`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:student-absent:${targetDate}` }
-      );
-    } else if (rec.status === 'late') {
-      notifyParent(
-        student.id,
-        `حضر ابنك ${student.full_name} متأخراً`,
-        `تم تسجيل تأخر ${student.full_name} عن موعد الحلقة بتاريخ ${targetDate}.${rec.note ? ` الملاحظة: ${rec.note}` : ''}`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:late:${targetDate}` }
-      );
-      notifyStudent(
-        student.id,
-        'تم تسجيل تأخر حضورك',
-        `تم تسجيل حضورك متأخراً بتاريخ ${targetDate}. احرص على الوصول في الوقت المحدد.`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:student-late:${targetDate}` }
-      );
-    } else if (rec.status === 'excused') {
-      notifyParent(
-        student.id,
-        `تم تسجيل استئذان ابنك ${student.full_name}`,
-        `تم تسجيل استئذان ${student.full_name} بتاريخ ${targetDate}.${rec.note ? ` سبب الاستئذان: ${rec.note}` : ''}`,
-        'attendance',
-        { dedupeKey: `${student.id}:attendance:excused:${targetDate}` }
-      );
+    }
+    if (previous && !changed) return;
+
+    const version = hashPayload({ status: rec.status, note: rec.note || '' }).slice(0, 12);
+    const baseKey = clientKey
+      ? `attendance:${clientKey}:${student.id}`
+      : `attendance:${student.id}:${targetDate}:${version}`;
+    const correction = Boolean(previous && changed);
+    const titlePrefix = correction ? 'تصحيح: ' : '';
+    const details = `الحضور: ${statusLabels[rec.status]}.${rec.note ? ` الملاحظة: ${rec.note}.` : ''} الحلقة: ${student.circle_name || '—'}. التاريخ: ${targetDate}.`;
+    notifyParent(
+      student.id,
+      `${titlePrefix}متابعة ${student.full_name}`,
+      `السلام عليكم ورحمة الله وبركاته.\nولي أمر الطالب: ${student.full_name}\n${details}`,
+      'attendance',
+      { dedupeKey: `${baseKey}:parent`, eventType: correction ? 'attendance_correction' : 'attendance', isCorrection: correction, aggregate: true, notifyGuardianWithoutAccount: true }
+    );
+    notifyStudent(
+      student.id,
+      `${titlePrefix}تسجيل الحضور`,
+      details,
+      'attendance',
+      { dedupeKey: `${baseKey}:student`, eventType: correction ? 'attendance_correction' : 'attendance', isCorrection: correction, aggregate: true }
+    );
+
+    if (rec.status === 'absent') {
+      const threshold = getNotificationSettings().repeated_absence_threshold;
+      const absences = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM attendance WHERE student_id = ? AND status = 'absent' AND date >= date(?, '-30 days')`
+      ).get(student.id, targetDate).cnt;
+      if (absences >= threshold) {
+        notifyAdministration(
+          'غياب متكرر يحتاج متابعة',
+          `سجل الطالب ${student.full_name} ${absences} غيابات خلال آخر 30 يوماً في حلقة ${student.circle_name || '—'}.`,
+          { dedupeKey: `repeated-absence:${student.id}:${targetDate}:${absences}`, eventType: 'repeated_absence', studentId: student.id, excludeUserId: req.user.id }
+        );
+      }
     }
   });
 
-  res.json({ ok: true, count: records.length, date: targetDate });
+  res.json({ ok: true, count: saved, date: targetDate });
 });
 
 router.get('/attendance/history', requireAuth, (req, res) => {
@@ -793,6 +986,12 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
   }
   const student = db.prepare(`SELECT * FROM students WHERE id = ?`).get(Number(student_id));
   if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+  const recitationClientKey = String(req.headers['idempotency-key'] || req.body?.idempotency_key || '').trim();
+  if (recitationClientKey) {
+    const prior = db.prepare(`SELECT result_json FROM followup_submissions WHERE idempotency_key = ?`)
+      .get(`recitation:${recitationClientKey}`);
+    if (prior) return res.json({ ...JSON.parse(prior.result_json || '{}'), duplicate: true });
+  }
 
   const gradePoints = { excellent: 15, very_good: 10, good: 6, needs_review: 2 };
   const validGrade = gradePoints[grade] !== undefined ? grade : 'excellent';
@@ -853,14 +1052,14 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
       completed ? 'أحسنت! سمّعت مقدارك اليومي، استمر' : 'يوجد تسميع يحتاج إلى مزيد من المراجعة',
       `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
       'recitation',
-      { dedupeKey: `${dedupeDateKey}:student` }
+      { dedupeKey: `${dedupeDateKey}:student`, aggregate: true }
     );
     notifyParent(
       student.id,
       completed ? `أحسنت! أتمّ ابنك ${student.full_name} التسميع اليوم` : `لم يكتمل تسميع المقدار المحدد لابنك ${student.full_name}`,
       `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
       'recitation',
-      { dedupeKey: `${dedupeDateKey}:parent` }
+      { dedupeKey: `${dedupeDateKey}:parent`, notifyGuardianWithoutAccount: true, aggregate: true }
     );
   } else if (validType === 'revision_near' || validType === 'revision_far') {
     notifyStudent(
@@ -870,7 +1069,7 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
         : 'لم تُكمل مراجعتك اليومية',
       `${surah_name} (${ayah_from}-${ayah_to}) — التقدير: ${gradeLabels[validGrade]}.`,
       'review',
-      { dedupeKey: `${dedupeDateKey}:student` }
+      { dedupeKey: `${dedupeDateKey}:student`, aggregate: true }
     );
     notifyParent(
       student.id,
@@ -879,14 +1078,15 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
         : `يحتاج ابنك ${student.full_name} إلى مزيد من الاهتمام بالمراجعة`,
       `${surah_name} (${ayah_from}-${ayah_to}) — التقدير: ${gradeLabels[validGrade]}.`,
       'review',
-      { dedupeKey: `${dedupeDateKey}:parent` }
+      { dedupeKey: `${dedupeDateKey}:parent`, notifyGuardianWithoutAccount: true, aggregate: true }
     );
   } else {
     notifyStudentAndParent(
       student.id,
       `تم تسجيل تلاوة لـ ${student.full_name}`,
       `${surah_name} (${ayah_from}-${ayah_to}) بتقدير ${gradeLabels[validGrade]} (${score ?? 95}%).`,
-      'recitation'
+      'recitation',
+      { dedupeKey: `${dedupeDateKey}:tilawah`, aggregate: true, notifyGuardianWithoutAccount: true }
     );
   }
 
@@ -898,6 +1098,15 @@ router.post('/recitations', requireAuth, requireRole('teacher'), (req, res) => {
        WHERE r.id = ?`
     )
     .get(Number(result.lastInsertRowid));
+  if (recitationClientKey) {
+    db.prepare(
+      `INSERT OR IGNORE INTO followup_submissions
+        (idempotency_key, student_id, date, payload_hash, result_json, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(`recitation:${recitationClientKey}`, student.id, recDate,
+      hashPayload({ validType, surah_name, ayah_from, ayah_to, validGrade }),
+      JSON.stringify(created), req.user.id);
+  }
   res.status(201).json(created);
 });
 
@@ -957,7 +1166,8 @@ router.post('/plans', requireAuth, requireRole('teacher'), (req, res) => {
     Number(student_id),
     'خطة حفظ جديدة',
     `تمت إضافة خطة "${title}" (${surah_from} إلى ${surah_to}) — ${daily_target}.`,
-    'plan'
+    'plan',
+    { dedupeKey: `plan:${result.lastInsertRowid}:created`, eventType: 'plan_created', notifyGuardianWithoutAccount: true }
   );
   const created = db
     .prepare(`SELECT p.*, s.full_name AS student_name FROM plans p JOIN students s ON s.id = p.student_id WHERE p.id = ?`)
@@ -1008,6 +1218,12 @@ router.put('/plans/:id', requireAuth, (req, res) => {
       'plan',
       { dedupeKey: `plan:completed:${existing.id}:parent` }
     );
+  }
+  if (updated.title !== existing.title || updated.daily_target !== existing.daily_target || updated.end_date !== existing.end_date) {
+    const version = hashPayload({ title: updated.title, target: updated.daily_target, end: updated.end_date }).slice(0, 12);
+    notifyStudentAndParent(existing.student_id, 'تصحيح: تحديث خطة الحفظ',
+      `الخطة: ${updated.title} — الهدف اليومي: ${updated.daily_target} — تاريخ الانتهاء: ${updated.end_date}.`,
+      'plan', { dedupeKey: `plan:${existing.id}:correction:${version}`, eventType: 'plan_correction', isCorrection: true, notifyGuardianWithoutAccount: true });
   }
   res.json(updated);
 });
@@ -1089,6 +1305,9 @@ router.post('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) =
       { dedupeKey: `schedule:${createdId}:parent:${student.id}`, sourceType: 'schedule', sourceId: createdId }
     );
   });
+  notifyTeachers(plan.kind === 'lesson' ? 'درس جديد في خطة الحلقة' : 'نشاط جديد في خطة الحلقة',
+    `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
+    { category: 'activity', eventType: 'schedule_created', dedupeKey: `schedule:${createdId}:teachers`, excludeUserId: req.user.id });
   res.status(201).json({ id: createdId, ...plan });
 });
 
@@ -1121,6 +1340,9 @@ router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res
       { dedupeKey: `schedule:${existing.id}:update:${plan.date}:${plan.place}:parent:${student.id}` }
     );
   });
+  notifyTeachers('تصحيح: تحديث خطة الدروس والأنشطة',
+    `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
+    { category: 'activity', eventType: 'schedule_correction', dedupeKey: `schedule:${existing.id}:correction:${plan.date}:${plan.place}:teachers`, excludeUserId: req.user.id, isCorrection: true });
   res.json({ id: existing.id, ...plan });
 });
 
@@ -1189,9 +1411,13 @@ router.post('/exams', requireAuth, requireRole('teacher'), (req, res) => {
       s.id,
       `موعد اختبار جديد: ${title}`,
       `النطاق: ${scope} — التاريخ: ${exam_date} الساعة ${exam_time || '4:30 م'}.`,
-      'exam'
+      'exam',
+      { dedupeKey: `exam:${result.lastInsertRowid}:scheduled`, eventType: 'exam_scheduled', notifyGuardianWithoutAccount: true }
     )
   );
+  notifyTeachers(`موعد اختبار جديد: ${title}`,
+    `النطاق: ${scope} — التاريخ: ${exam_date} الساعة ${exam_time || '4:30 م'}.`,
+    { category: 'exam', eventType: 'exam_scheduled', dedupeKey: `exam:${result.lastInsertRowid}:teachers`, excludeUserId: req.user.id });
 
   res.status(201).json(db.prepare(`SELECT * FROM exams WHERE id = ?`).get(Number(result.lastInsertRowid)));
 });
@@ -1210,6 +1436,12 @@ router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res
   }
   const numScore = marks.reduce((sum, m) => sum + m, 0);
   const grade = scoreToGradeLabel(numScore, EXAM_TOTAL);
+  const previousResult = db.prepare(`SELECT * FROM exam_results WHERE exam_id = ? AND student_id = ?`).get(examId, Number(student_id));
+  const resultChanged = previousResult && (
+    Number(previousResult.score) !== numScore ||
+    EXAM_PARTS.some((part, index) => Number(previousResult[part]) !== marks[index]) ||
+    String(previousResult.feedback || '') !== String(feedback || '')
+  );
   db.prepare(
     `INSERT INTO exam_results (exam_id, student_id, score, grade, feedback, hifz, tilawah, ahkam, discipline)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1220,15 +1452,20 @@ router.post('/exams/:id/results', requireAuth, requireRole('teacher'), (req, res
   ).run(examId, Number(student_id), numScore, grade, feedback || '', ...marks);
 
   db.prepare(`UPDATE exams SET status = 'completed' WHERE id = ?`).run(examId);
-  if (numScore >= EXAM_TOTAL * 0.85) {
+  if (numScore >= EXAM_TOTAL * 0.85 && !(previousResult && Number(previousResult.score) >= EXAM_TOTAL * 0.85)) {
     db.prepare(`UPDATE students SET points = points + 20 WHERE id = ?`).run(Number(student_id));
   }
-  notifyStudentAndParent(
-    Number(student_id),
-    `صدرت نتيجة ${exam.title}`,
-    `المجموع: ${numScore} من ${EXAM_TOTAL} (${grade})${feedback ? ` — ${feedback}` : ''}.`,
-    'exam'
-  );
+  if (!previousResult || resultChanged) {
+    const version = hashPayload({ marks, feedback: feedback || '' }).slice(0, 12);
+    const studentRow = db.prepare(`SELECT full_name FROM students WHERE id = ?`).get(Number(student_id));
+    notifyStudentAndParent(
+      Number(student_id),
+      `${resultChanged ? 'تصحيح: ' : ''}نتيجة ${exam.title} — ${studentRow?.full_name || ''}`,
+      `الحفظ: ${marks[0]}، التلاوة: ${marks[1]}، الأحكام: ${marks[2]}، الانضباط: ${marks[3]}. المجموع: ${numScore} من ${EXAM_TOTAL}. النتيجة: ${grade}.${feedback ? ` ملاحظات: ${feedback}` : ''}`,
+      'exam',
+      { dedupeKey: `exam-result:${examId}:${student_id}:${version}`, eventType: resultChanged ? 'exam_result_correction' : 'exam_result', isCorrection: Boolean(resultChanged), notifyGuardianWithoutAccount: true }
+    );
+  }
   res.json({ ok: true, grade, total: numScore });
 });
 
@@ -1289,7 +1526,8 @@ router.post('/certificates', requireAuth, requireRole('teacher'), (req, res) => 
     student.id,
     'شهادة تقدير جديدة! 🏅',
     `حصل ${student.full_name} على "${title}".`,
-    'certificate'
+    'certificate',
+    { dedupeKey: `certificate:${result.lastInsertRowid}`, eventType: 'certificate', notifyGuardianWithoutAccount: true }
   );
 
   const created = db
@@ -1496,28 +1734,43 @@ router.put('/monthly-report', requireAuth, requireRole('teacher'), (req, res) =>
   if (!db.prepare(`SELECT id FROM circles WHERE id = ?`).get(Number(circle_id))) {
     return res.status(404).json({ error: 'الحلقة غير موجودة' });
   }
+  const previousReport = db.prepare(`SELECT data FROM monthly_reports WHERE circle_id = ? AND month = ?`)
+    .get(Number(circle_id), month);
+  const reportHash = hashPayload(data);
+  const reportChanged = previousReport && hashPayload(JSON.parse(previousReport.data || '{}')) !== reportHash;
   db.prepare(
     `INSERT INTO monthly_reports (circle_id, month, data) VALUES (?, ?, ?)
      ON CONFLICT(circle_id, month) DO UPDATE SET data = excluded.data, updated_at = datetime('now')`
   ).run(Number(circle_id), month, JSON.stringify(data));
-  const students = db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(Number(circle_id));
-  students.forEach((student) => {
-    notifyStudent(
-      student.id,
-      'تم تحديث مستوى تقدمك للشهر',
-      `تم إصدار تحديث تقرير شهر ${month}. يمكنك الاطلاع على مستوى الحفظ والمراجعة والالتزام.`,
-      'report',
-      { dedupeKey: `monthly:${circle_id}:${month}:student:${student.id}` }
-    );
-    notifyParent(
-      student.id,
-      'تم إصدار التقرير الشهري الخاص بابنكم',
-      `تم إصدار تقرير شهر ${month}، ويمكنكم الاطلاع على مستوى ابنكم خلال الشهر.`,
-      'report',
-      { dedupeKey: `monthly:${circle_id}:${month}:parent:${student.id}` }
-    );
-  });
-  res.json({ ok: true });
+  if (!previousReport || reportChanged) {
+    const circle = db.prepare(`SELECT name FROM circles WHERE id = ?`).get(Number(circle_id));
+    const pdfTemplate = process.env.WHATSAPP_REPORT_PDF_URL_TEMPLATE || '';
+    const students = db.prepare(`SELECT id, full_name FROM students WHERE circle_id = ?`).all(Number(circle_id));
+    students.forEach((student) => {
+      const documentUrl = pdfTemplate
+        ? pdfTemplate.replaceAll('{student_id}', String(student.id)).replaceAll('{month}', month).replaceAll('{circle_id}', String(circle_id))
+        : '';
+      const version = reportHash.slice(0, 12);
+      notifyStudent(
+        student.id,
+        reportChanged ? 'تصحيح: تحديث تقريرك الشهري' : 'تم تحديث مستوى تقدمك للشهر',
+        `تم ${reportChanged ? 'تصحيح' : 'إصدار'} تقرير شهر ${month} لحلقة ${circle?.name || ''}. يمكنك الاطلاع على مستوى الحفظ والمراجعة والالتزام.`,
+        'report',
+        { dedupeKey: `monthly:${circle_id}:${month}:${version}:student:${student.id}`, eventType: reportChanged ? 'report_correction' : 'report', isCorrection: Boolean(reportChanged), documentUrl }
+      );
+      notifyParent(
+        student.id,
+        reportChanged ? `تصحيح: التقرير الشهري الخاص بـ ${student.full_name}` : `تم إصدار التقرير الشهري الخاص بـ ${student.full_name}`,
+        `تم ${reportChanged ? 'تصحيح' : 'إصدار'} تقرير شهر ${month} لحلقة ${circle?.name || ''}، ويمكنكم الاطلاع على مستوى ابنكم خلال الشهر.`,
+        'report',
+        { dedupeKey: `monthly:${circle_id}:${month}:${version}:parent:${student.id}`, eventType: reportChanged ? 'report_correction' : 'report', isCorrection: Boolean(reportChanged), notifyGuardianWithoutAccount: true, documentUrl }
+      );
+    });
+    notifyAdministration(reportChanged ? 'تصحيح تقرير شهري' : 'تم رفع تقرير شهري',
+      `تم ${reportChanged ? 'تصحيح' : 'رفع'} تقرير شهر ${month} لحلقة ${circle?.name || circle_id}.`,
+      { category: 'report', dedupeKey: `monthly-admin:${circle_id}:${month}:${reportHash.slice(0, 12)}`, eventType: 'report_submitted', excludeUserId: req.user.id });
+  }
+  res.json({ ok: true, correction: Boolean(reportChanged) });
 });
 
 // ==========================================
@@ -2145,16 +2398,86 @@ router.put('/center-whatsapp', requireAuth, requireRole('teacher'), (req, res) =
 });
 
 router.get('/whatsapp-deliveries', requireAuth, requireRole('teacher'), (req, res) => {
+  const status = String(req.query.status || '');
   const rows = db
     .prepare(
-      `SELECT w.*, u.name AS recipient_name
+      `SELECT w.*, COALESCE(NULLIF(w.recipient_name, ''), u.name) AS recipient_name,
+              s.full_name AS student_name
        FROM whatsapp_deliveries w
        LEFT JOIN users u ON u.id = w.user_id
+       LEFT JOIN students s ON s.id = w.student_id
+       WHERE (? = '' OR w.status = ?)
        ORDER BY w.created_at DESC, w.id DESC
-       LIMIT 200`
+       LIMIT 300`
     )
-    .all();
-  res.json(rows);
+    .all(status, status);
+  const stats = db.prepare(
+    `SELECT status, COUNT(*) AS count FROM whatsapp_deliveries GROUP BY status`
+  ).all();
+  res.json({ deliveries: rows, stats });
+});
+
+router.post('/whatsapp-deliveries/:id/retry', requireAuth, requireRole('teacher'), async (req, res) => {
+  const delivery = await retryDelivery(Number(req.params.id));
+  if (!delivery) return res.status(404).json({ error: 'الرسالة غير موجودة' });
+  res.json(delivery);
+});
+
+router.get('/notification-settings', requireAuth, requireRole('teacher'), (_req, res) => {
+  res.json(getNotificationSettings());
+});
+
+router.put('/notification-settings', requireAuth, requireRole('teacher'), (req, res) => {
+  res.json(updateNotificationSettings(req.body || {}));
+});
+
+router.get('/whatsapp-recipients', requireAuth, requireRole('teacher'), (_req, res) => {
+  const users = db.prepare(
+    `SELECT u.id, u.name, u.email, u.role, u.phone,
+            COALESCE(p.whatsapp_enabled, 1) AS whatsapp_enabled,
+            COALESCE(p.consent_status, 'unknown') AS consent_status,
+            COALESCE(p.enabled_categories, '') AS enabled_categories
+     FROM users u
+     LEFT JOIN whatsapp_recipient_preferences p ON p.user_id = u.id
+     ORDER BY u.role, u.name`
+  ).all();
+  const guardians = db.prepare(
+    `SELECT id AS student_id, full_name AS student_name, guardian_name, guardian_phone, parent_id
+     FROM students ORDER BY full_name`
+  ).all();
+  res.json({ users, guardians });
+});
+
+router.put('/whatsapp-recipients/:userId', requireAuth, requireRole('teacher'), (req, res) => {
+  const user = db.prepare(`SELECT id FROM users WHERE id = ?`).get(Number(req.params.userId));
+  if (!user) return res.status(404).json({ error: 'المستخدم غير موجود' });
+  const phone = normalizeWhatsAppPhone(req.body?.phone);
+  if (req.body?.phone && !phone) return res.status(400).json({ error: 'رقم واتساب غير صحيح' });
+  if (req.body?.phone !== undefined) db.prepare(`UPDATE users SET phone = ? WHERE id = ?`).run(phone, user.id);
+  const consent = ['unknown', 'granted', 'denied'].includes(req.body?.consent_status) ? req.body.consent_status : 'unknown';
+  const categories = Array.isArray(req.body?.enabled_categories)
+    ? req.body.enabled_categories.join(',')
+    : String(req.body?.enabled_categories || '');
+  db.prepare(
+    `INSERT INTO whatsapp_recipient_preferences (user_id, whatsapp_enabled, consent_status, enabled_categories)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       whatsapp_enabled = excluded.whatsapp_enabled,
+       consent_status = excluded.consent_status,
+       enabled_categories = excluded.enabled_categories,
+       updated_at = datetime('now')`
+  ).run(user.id, req.body?.whatsapp_enabled === false ? 0 : 1, consent, categories);
+  res.json({ ok: true });
+});
+
+router.put('/whatsapp-guardians/:studentId', requireAuth, requireRole('teacher'), (req, res) => {
+  const student = db.prepare(`SELECT id FROM students WHERE id = ?`).get(Number(req.params.studentId));
+  if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
+  const phone = normalizeWhatsAppPhone(req.body?.guardian_phone);
+  if (req.body?.guardian_phone && !phone) return res.status(400).json({ error: 'رقم واتساب غير صحيح' });
+  db.prepare(`UPDATE students SET guardian_name = ?, guardian_phone = ? WHERE id = ?`)
+    .run(String(req.body?.guardian_name || '').trim(), phone, student.id);
+  res.json({ ok: true });
 });
 
 router.get('/whatsapp/webhook', (req, res) => {
@@ -2173,6 +2496,7 @@ router.post('/whatsapp/webhook', (req, res) => {
   const entries = req.body?.entry || [];
   entries.forEach((entry) => {
     (entry.changes || []).forEach((change) => {
+      (change.value?.messages || []).forEach((message) => handleInboundWhatsAppMessage(message));
       (change.value?.statuses || []).forEach((status) => {
         const providerId = String(status.id || '');
         const mappedStatus =
@@ -2214,15 +2538,19 @@ router.get('/notification-preferences', requireAuth, (req, res) => {
   const pref = db
     .prepare(`SELECT * FROM notification_preferences WHERE user_id = ?`)
     .get(req.user.id);
-  res.json(
-    pref || {
+  const whatsappPref = db.prepare(`SELECT * FROM whatsapp_recipient_preferences WHERE user_id = ?`).get(req.user.id);
+  res.json({
+    ...(pref || {
       user_id: req.user.id,
-      enabled_categories: 'attendance,recitation,review,exam,certificate,message,plan,activity,report,admin,general',
+      enabled_categories: 'attendance,recitation,review,exam,certificate,message,plan,activity,report,admin,general,followup',
       quiet_from: '22:00',
       quiet_to: '07:00',
       mobile_enabled: 1,
-    }
-  );
+    }),
+    whatsapp_enabled: whatsappPref ? Boolean(whatsappPref.whatsapp_enabled) : true,
+    consent_status: whatsappPref?.consent_status || 'unknown',
+    phone: req.user.phone || '',
+  });
 });
 
 router.put('/notification-preferences', requireAuth, (req, res) => {
@@ -2231,6 +2559,9 @@ router.put('/notification-preferences', requireAuth, (req, res) => {
     quiet_from,
     quiet_to,
     mobile_enabled,
+    whatsapp_enabled,
+    consent_status,
+    phone,
   } = req.body || {};
   const categories = Array.isArray(enabled_categories)
     ? enabled_categories.join(',')
@@ -2252,16 +2583,33 @@ router.put('/notification-preferences', requireAuth, (req, res) => {
     String(quiet_to || '07:00'),
     mobile_enabled === false ? 0 : 1
   );
+  if (phone !== undefined) {
+    const cleanPhone = normalizeWhatsAppPhone(phone);
+    if (phone && !cleanPhone) return res.status(400).json({ error: 'رقم واتساب غير صحيح' });
+    db.prepare(`UPDATE users SET phone = ? WHERE id = ?`).run(cleanPhone, req.user.id);
+  }
+  if (whatsapp_enabled !== undefined || consent_status !== undefined) {
+    const consent = ['unknown', 'granted', 'denied'].includes(consent_status) ? consent_status : 'unknown';
+    db.prepare(
+      `INSERT INTO whatsapp_recipient_preferences (user_id, whatsapp_enabled, consent_status, enabled_categories)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         whatsapp_enabled = excluded.whatsapp_enabled,
+         consent_status = excluded.consent_status,
+         enabled_categories = excluded.enabled_categories,
+         updated_at = datetime('now')`
+    ).run(req.user.id, whatsapp_enabled === false ? 0 : 1, consent, categories);
+  }
   res.json({ ok: true });
 });
 
 router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, res) => {
-  const { audience, student_id, circle_id, title, body, category, send_at } = req.body || {};
+  const { audience, student_id, circle_id, title, body, category, send_at, document_url } = req.body || {};
   if (!title || !body) {
     return res.status(400).json({ error: 'يرجى كتابة عنوان الإشعار ونصه' });
   }
 
-  const validCategory = ['attendance', 'recitation', 'review', 'exam', 'certificate', 'message', 'plan', 'activity', 'report', 'admin', 'general'].includes(category)
+  const validCategory = ['attendance', 'recitation', 'review', 'exam', 'certificate', 'message', 'plan', 'activity', 'report', 'admin', 'general', 'followup'].includes(category)
     ? category
     : 'admin';
 
@@ -2275,7 +2623,9 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
   }
 
   const targets = new Set();
-  if (audience === 'student' && student_id) {
+  if (audience === 'parent' && !student_id) {
+    db.prepare(`SELECT id FROM users WHERE role = 'parent'`).all().forEach((row) => targets.add(row.id));
+  } else if (audience === 'student' && student_id) {
     const student = db.prepare(`SELECT user_id FROM students WHERE id = ?`).get(Number(student_id));
     if (student?.user_id) targets.add(student.user_id);
   } else if (audience === 'parent' && student_id) {
@@ -2289,6 +2639,12 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
     db.prepare(`SELECT parent_id FROM students WHERE circle_id = ? AND parent_id IS NOT NULL`)
       .all(Number(circle_id))
       .forEach((row) => targets.add(row.parent_id));
+  } else if (audience === 'teachers') {
+    db.prepare(`SELECT id FROM users WHERE role = 'teacher'`).all().forEach((row) => targets.add(row.id));
+  } else if (audience === 'parents') {
+    db.prepare(`SELECT id FROM users WHERE role = 'parent'`).all().forEach((row) => targets.add(row.id));
+  } else if (audience === 'students') {
+    db.prepare(`SELECT id FROM users WHERE role = 'student'`).all().forEach((row) => targets.add(row.id));
   } else if (audience === 'general') {
     db.prepare(`SELECT id FROM users`).all().forEach((row) => targets.add(row.id));
   } else {
@@ -2304,6 +2660,9 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
       {
         sendAt,
         sourceType: 'admin',
+        eventType: 'admin_announcement',
+        documentUrl: document_url || '',
+        studentId: student_id ? Number(student_id) : undefined,
         dedupeKey: sendAt
           ? `admin:${req.user.id}:${sendAt}:${audience}:${student_id || circle_id || 'all'}:${String(title)}`
           : `admin:${Date.now()}:${userId}:${String(title)}`,

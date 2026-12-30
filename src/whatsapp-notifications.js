@@ -1,0 +1,608 @@
+const crypto = require('crypto');
+const { db } = require('./db');
+
+const ALL_CATEGORIES = [
+  'attendance', 'recitation', 'review', 'exam', 'certificate', 'message',
+  'plan', 'activity', 'report', 'admin', 'general', 'followup',
+];
+
+function normalizeWhatsAppPhone(value) {
+  const digits = String(value || '').replace(/\D/g, '');
+  return digits.length >= 8 ? digits : '';
+}
+
+function parseCategories(value) {
+  return String(value || '').split(',').map((v) => v.trim()).filter(Boolean);
+}
+
+function getNotificationSettings() {
+  db.prepare(`INSERT OR IGNORE INTO notification_settings (id) VALUES (1)`).run();
+  return db.prepare(`SELECT * FROM notification_settings WHERE id = 1`).get();
+}
+
+function updateNotificationSettings(input = {}) {
+  const current = getNotificationSettings();
+  const bool = (name) => (input[name] === undefined ? current[name] : input[name] ? 1 : 0);
+  const time = (name, fallback) => (/^\d{2}:\d{2}$/.test(String(input[name] || '')) ? String(input[name]) : fallback);
+  const categories = (name) => {
+    if (input[name] === undefined) return current[name];
+    const values = Array.isArray(input[name]) ? input[name] : parseCategories(input[name]);
+    return values.filter((v) => ALL_CATEGORIES.includes(v)).join(',');
+  };
+  const next = {
+    enabled: bool('enabled'),
+    parent_enabled: bool('parent_enabled'),
+    student_enabled: bool('student_enabled'),
+    teacher_enabled: bool('teacher_enabled'),
+    admin_enabled: bool('admin_enabled'),
+    delivery_mode: ['instant', 'daily'].includes(input.delivery_mode) ? input.delivery_mode : current.delivery_mode,
+    send_from: time('send_from', current.send_from),
+    send_to: time('send_to', current.send_to),
+    daily_time: time('daily_time', current.daily_time),
+    aggregation_minutes: Math.min(120, Math.max(0, Number(input.aggregation_minutes ?? current.aggregation_minutes) || 0)),
+    require_consent: bool('require_consent'),
+    repeated_absence_threshold: Math.min(30, Math.max(2, Number(input.repeated_absence_threshold ?? current.repeated_absence_threshold) || 3)),
+    parent_categories: categories('parent_categories'),
+    student_categories: categories('student_categories'),
+    teacher_categories: categories('teacher_categories'),
+    admin_categories: categories('admin_categories'),
+  };
+  const columns = Object.keys(next);
+  db.prepare(
+    `UPDATE notification_settings SET ${columns.map((c) => `${c} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = 1`
+  ).run(...Object.values(next));
+  return getNotificationSettings();
+}
+
+function hhmm(date) {
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function sqliteDateTime(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function atTime(date, time) {
+  const [hours, minutes] = String(time || '20:00').split(':').map(Number);
+  const result = new Date(date);
+  result.setHours(hours || 0, minutes || 0, 0, 0);
+  return result;
+}
+
+// Returns null when sending is allowed now, otherwise the next allowed Date.
+function nextAllowedSendAt(settings, userId, now = new Date(), forceDaily = false) {
+  if (forceDaily || settings.delivery_mode === 'daily') {
+    let target = atTime(now, settings.daily_time);
+    if (target <= now) target.setDate(target.getDate() + 1);
+    return target;
+  }
+  const windows = [[settings.send_from, settings.send_to]];
+  if (userId) {
+    const pref = db.prepare(`SELECT quiet_from, quiet_to FROM notification_preferences WHERE user_id = ?`).get(userId);
+    if (pref?.quiet_from && pref?.quiet_to) {
+      // Quiet 22:00-07:00 means allowed 07:00-22:00.
+      windows.push([pref.quiet_to, pref.quiet_from]);
+    }
+  }
+  let candidate = new Date(now);
+  for (let guard = 0; guard < 8; guard += 1) {
+    const current = hhmm(candidate);
+    let moved = false;
+    for (const [from, to] of windows) {
+      if (!from || !to || from === to) continue;
+      const inside = from < to ? current >= from && current < to : current >= from || current < to;
+      if (!inside) {
+        let target = atTime(candidate, from);
+        if (target <= candidate) target.setDate(target.getDate() + 1);
+        candidate = target;
+        moved = true;
+        break;
+      }
+    }
+    if (!moved) return candidate.getTime() === now.getTime() ? null : candidate;
+  }
+  return candidate;
+}
+
+function isCategoryEnabled(userId, category) {
+  const pref = db.prepare(`SELECT enabled_categories FROM notification_preferences WHERE user_id = ?`).get(userId);
+  if (!pref) return true;
+  return parseCategories(pref.enabled_categories).includes(category);
+}
+
+function roleAllowsWhatsApp(settings, role, category) {
+  if (!settings.enabled) return 'إشعارات واتساب موقوفة من الإعدادات';
+  const roleKey = role === 'parent' ? 'parent' : role === 'student' ? 'student' : role === 'admin' ? 'admin' : 'teacher';
+  if (!settings[`${roleKey}_enabled`]) return `إشعارات واتساب موقوفة لدور ${roleKey}`;
+  const categories = parseCategories(settings[`${roleKey}_categories`]);
+  if (categories.length && !categories.includes(category)) return `فئة ${category} غير مفعلة لهذا الدور`;
+  return '';
+}
+
+function recipientPreference(userId) {
+  if (!userId) return null;
+  return db.prepare(`SELECT * FROM whatsapp_recipient_preferences WHERE user_id = ?`).get(userId) || null;
+}
+
+function resolveRecipient({ userId, phone, role, studentId }) {
+  const user = userId ? db.prepare(`SELECT id, name, role, phone FROM users WHERE id = ?`).get(userId) : null;
+  let resolvedPhone = normalizeWhatsAppPhone(phone || user?.phone);
+  let recipientName = user?.name || '';
+  if (!resolvedPhone && role === 'parent') {
+    const guardian = studentId
+      ? db.prepare(`SELECT guardian_name, guardian_phone FROM students WHERE id = ?`).get(studentId)
+      : db.prepare(`SELECT guardian_name, guardian_phone FROM students WHERE parent_id = ? LIMIT 1`).get(userId);
+    resolvedPhone = normalizeWhatsAppPhone(guardian?.guardian_phone);
+    recipientName = recipientName || guardian?.guardian_name || '';
+  }
+  if (!recipientName && studentId && role === 'parent') {
+    recipientName = db.prepare(`SELECT guardian_name FROM students WHERE id = ?`).get(studentId)?.guardian_name || '';
+  }
+  return { user, phone: resolvedPhone, name: recipientName, role: role || user?.role || '' };
+}
+
+function insertDelivery(fields) {
+  const result = db.prepare(
+    `INSERT OR IGNORE INTO whatsapp_deliveries
+      (user_id, recipient_phone, notification_id, title, body, status, error_message,
+       recipient_name, recipient_role, student_id, event_type, category,
+       idempotency_key, scheduled_for, document_url, is_correction)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    fields.userId || null,
+    fields.phone || '',
+    fields.notificationId || null,
+    fields.title || '',
+    fields.body || '',
+    fields.status || 'queued',
+    fields.errorMessage || '',
+    fields.recipientName || '',
+    fields.role || '',
+    fields.studentId || null,
+    fields.eventType || fields.category || 'general',
+    fields.category || 'general',
+    fields.idempotencyKey || null,
+    fields.scheduledFor || null,
+    fields.documentUrl || '',
+    fields.isCorrection ? 1 : 0
+  );
+  if (!result.changes && fields.idempotencyKey) {
+    return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE idempotency_key = ?`).get(fields.idempotencyKey);
+  }
+  return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(Number(result.lastInsertRowid));
+}
+
+function queueWhatsAppDelivery(options = {}) {
+  const settings = getNotificationSettings();
+  const category = options.category || 'general';
+  const recipient = resolveRecipient(options);
+  const idempotencyKey = options.idempotencyKey ? String(options.idempotencyKey) : null;
+  if (idempotencyKey) {
+    const existing = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE idempotency_key = ?`).get(idempotencyKey);
+    if (existing) return { delivery: existing, duplicate: true };
+  }
+
+  let skipReason = roleAllowsWhatsApp(settings, recipient.role, category);
+  const pref = recipientPreference(options.userId);
+  if (!skipReason && pref && !pref.whatsapp_enabled) skipReason = 'المستلم أوقف إشعارات واتساب';
+  if (!skipReason && pref?.consent_status === 'denied') skipReason = 'المستلم لم يوافق على إشعارات واتساب';
+  if (!skipReason && settings.require_consent && options.userId && pref?.consent_status !== 'granted') {
+    skipReason = 'بانتظار موافقة المستلم على إشعارات واتساب';
+  }
+  if (!skipReason && pref?.enabled_categories && !parseCategories(pref.enabled_categories).includes(category)) {
+    skipReason = 'المستلم أوقف هذه الفئة من الإشعارات';
+  }
+  if (!skipReason && !recipient.phone) skipReason = 'لا يوجد رقم واتساب مسجل للمستلم';
+
+  const now = options.now ? new Date(options.now) : new Date();
+  let scheduledFor = options.scheduledFor ? new Date(options.scheduledFor) : null;
+  if (!skipReason && !scheduledFor) {
+    scheduledFor = nextAllowedSendAt(settings, options.userId, now, options.forceDaily);
+  }
+  if (!skipReason && settings.aggregation_minutes > 0 && options.aggregate && !scheduledFor) {
+    scheduledFor = new Date(now.getTime() + settings.aggregation_minutes * 60 * 1000);
+  }
+
+  const delivery = insertDelivery({
+    ...options,
+    phone: recipient.phone,
+    recipientName: options.recipientName || recipient.name,
+    role: recipient.role,
+    category,
+    idempotencyKey,
+    status: skipReason ? 'skipped' : scheduledFor && scheduledFor > now ? 'scheduled' : 'queued',
+    errorMessage: skipReason,
+    scheduledFor: scheduledFor ? sqliteDateTime(scheduledFor) : null,
+  });
+
+  if (delivery?.status === 'queued') {
+    sendWhatsAppMessage(delivery.id).catch(() => {});
+  }
+  return { delivery, duplicate: false, skipped: Boolean(skipReason) };
+}
+
+function templateForCategory(category) {
+  const key = `WHATSAPP_TEMPLATE_${String(category || '').toUpperCase()}`;
+  return process.env[key] || process.env.WHATSAPP_TEMPLATE_NAME || '';
+}
+
+async function sendWhatsAppMessage(deliveryId) {
+  const delivery = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+  if (!delivery || ['sent', 'delivered', 'read', 'skipped'].includes(delivery.status)) return delivery;
+
+  if (process.env.WHATSAPP_DRY_RUN === '1') {
+    db.prepare(
+      `UPDATE whatsapp_deliveries
+       SET status = 'sent', provider_message_id = ?, error_message = '',
+           attempt_count = attempt_count + 1, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(`dry-run-${delivery.id}`, deliveryId);
+    return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+  }
+
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
+  if (!phoneNumberId || !accessToken) {
+    markDeliveryFailed(delivery, 'لم يتم إعداد WhatsApp Business API');
+    return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+  }
+
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v22.0';
+  const templateName = delivery.document_url ? '' : templateForCategory(delivery.category);
+  let payload;
+  if (delivery.document_url) {
+    payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: delivery.recipient_phone,
+      type: 'document',
+      document: {
+        link: delivery.document_url,
+        filename: 'تقرير-الحلقة.pdf',
+        caption: delivery.title ? `${delivery.title}\n${delivery.body}` : delivery.body,
+      },
+    };
+  } else if (templateName) {
+    payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: delivery.recipient_phone,
+      type: 'template',
+      template: {
+        name: templateName,
+        language: { code: process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'ar' },
+        components: [{
+          type: 'body',
+          parameters: [
+            { type: 'text', text: String(delivery.title || 'إشعار من المنصة').slice(0, 500) },
+            { type: 'text', text: String(delivery.body || '').slice(0, 900) },
+          ],
+        }],
+      },
+    };
+  } else {
+    payload = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: delivery.recipient_phone,
+      type: 'text',
+      text: {
+        preview_url: false,
+        body: delivery.title ? `${delivery.title}\n${delivery.body}` : delivery.body,
+      },
+    };
+  }
+
+  try {
+    const response = await fetch(
+      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error?.message || `خطأ WhatsApp (${response.status})`);
+    db.prepare(
+      `UPDATE whatsapp_deliveries
+       SET status = 'sent', provider_message_id = ?, error_message = '',
+           attempt_count = attempt_count + 1, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(data.messages?.[0]?.id || '', deliveryId);
+  } catch (error) {
+    markDeliveryFailed(delivery, String(error.message || 'تعذر إرسال الرسالة').slice(0, 500));
+  }
+  return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+}
+
+function markDeliveryFailed(delivery, message) {
+  db.prepare(
+    `UPDATE whatsapp_deliveries
+     SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1,
+         updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(message, delivery.id);
+  // Alert administration once per failed delivery, without alerting about admin alerts themselves.
+  if (delivery.event_type !== 'delivery_failure') {
+    notifyAdministration(
+      'تعذر إرسال إشعار واتساب',
+      `فشل إرسال إشعار «${delivery.title || delivery.event_type}» إلى ${delivery.recipient_name || delivery.recipient_phone}. السبب: ${message}`,
+      { dedupeKey: `delivery-failure:${delivery.id}`, eventType: 'delivery_failure', skipWhatsApp: false }
+    );
+  }
+}
+
+function createNotification(userId, title, body, category = 'general', options = {}) {
+  if (!userId) return null;
+  if (!isCategoryEnabled(userId, category)) return null;
+
+  const dedupeKey = options.dedupeKey || options.idempotencyKey ? String(options.dedupeKey || options.idempotencyKey) : '';
+  if (dedupeKey) {
+    const exists = db.prepare(`SELECT 1 FROM notification_dispatches WHERE user_id = ? AND dedupe_key = ?`).get(userId, dedupeKey);
+    if (exists) return null;
+  }
+
+  const settings = getNotificationSettings();
+  const user = db.prepare(`SELECT role FROM users WHERE id = ?`).get(userId);
+  const role = options.role || user?.role || '';
+  const now = options.now ? new Date(options.now) : new Date();
+  let sendAt = options.sendAt ? new Date(options.sendAt) : null;
+  if (!sendAt && !options.immediateInApp) {
+    sendAt = nextAllowedSendAt(settings, userId, now, options.forceDaily);
+  }
+
+  const notification = db.prepare(
+    `INSERT INTO notifications (user_id, title, body, category, send_at, source_type, source_id)
+     VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`
+  ).run(
+    userId,
+    title,
+    body,
+    category,
+    sendAt ? sqliteDateTime(sendAt) : null,
+    options.sourceType || options.eventType || '',
+    options.sourceId ? Number(options.sourceId) : null
+  );
+  const notificationId = Number(notification.lastInsertRowid);
+
+  if (dedupeKey) {
+    db.prepare(`INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`).run(userId, dedupeKey);
+  }
+
+  if (!options.skipWhatsApp) {
+    queueWhatsAppDelivery({
+      userId,
+      role,
+      studentId: options.studentId,
+      notificationId,
+      title: String(title),
+      body: String(body),
+      category,
+      eventType: options.eventType || category,
+      idempotencyKey: dedupeKey ? `wa:${userId}:${dedupeKey}` : options.whatsappIdempotencyKey,
+      scheduledFor: sendAt,
+      documentUrl: options.documentUrl,
+      isCorrection: options.isCorrection,
+      aggregate: options.aggregate,
+      forceDaily: options.forceDaily,
+      now,
+    });
+  }
+  return notificationId;
+}
+
+function notifyAdministration(title, body, options = {}) {
+  const settings = getNotificationSettings();
+  if (!settings.admin_enabled && !options.force) return [];
+  const teachers = db.prepare(`SELECT id, name, phone FROM users WHERE role = 'teacher'`).all()
+    .filter((teacher) => teacher.id !== options.excludeUserId);
+  const ids = [];
+  teachers.forEach((teacher) => {
+    const id = createNotification(teacher.id, title, body, options.category || 'admin', {
+      ...options,
+      role: 'admin',
+      eventType: options.eventType || 'admin',
+      dedupeKey: options.dedupeKey ? `${options.dedupeKey}:teacher:${teacher.id}` : undefined,
+    });
+    if (id) ids.push(id);
+  });
+  const center = db.prepare(`SELECT phone FROM center_whatsapp_settings WHERE id = 1`).get();
+  const adminPhone = normalizeWhatsAppPhone(process.env.WHATSAPP_ADMIN_PHONE || center?.phone);
+  const alreadyCovered = teachers.some((teacher) => normalizeWhatsAppPhone(teacher.phone) === adminPhone);
+  if (adminPhone && !alreadyCovered && !options.skipWhatsApp) {
+    queueWhatsAppDelivery({
+      phone: adminPhone,
+      recipientName: 'إدارة المركز',
+      role: 'admin',
+      title,
+      body,
+      category: options.category || 'admin',
+      eventType: options.eventType || 'admin',
+      studentId: options.studentId,
+      idempotencyKey: options.dedupeKey ? `wa:admin:${options.dedupeKey}` : undefined,
+      isCorrection: options.isCorrection,
+    });
+  }
+  return ids;
+}
+
+function notifyTeachers(title, body, options = {}) {
+  const teachers = db.prepare(`SELECT id FROM users WHERE role = 'teacher'`).all()
+    .filter((teacher) => teacher.id !== options.excludeUserId);
+  return teachers.map((teacher) => createNotification(teacher.id, title, body, options.category || 'admin', {
+    ...options,
+    role: 'teacher',
+    dedupeKey: options.dedupeKey ? `${options.dedupeKey}:teacher:${teacher.id}` : undefined,
+  })).filter(Boolean);
+}
+
+function mergeScheduledDeliveries(rows) {
+  const groups = new Map();
+  rows.forEach((row) => {
+    const key = [row.user_id || row.recipient_phone, row.student_id || ''].join(':');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(row);
+  });
+  const ready = [];
+  groups.forEach((group) => {
+    if (group.length === 1) {
+      ready.push(group[0]);
+      return;
+    }
+    const first = group[0];
+    const lines = group.map((row) => `• ${row.title}${row.body ? `\n${row.body}` : ''}`);
+    const summary = insertDelivery({
+      userId: first.user_id,
+      phone: first.recipient_phone,
+      recipientName: first.recipient_name,
+      role: first.recipient_role,
+      studentId: first.student_id,
+      title: 'ملخص إشعارات الحلقة',
+      body: lines.join('\n\n'),
+      category: first.category,
+      eventType: 'daily_summary',
+      idempotencyKey: `summary:${group.map((row) => row.id).join('-')}`,
+      status: 'queued',
+    });
+    group.forEach((row) => {
+      db.prepare(
+        `UPDATE whatsapp_deliveries SET status = 'skipped', error_message = 'دُمجت في ملخص واحد', updated_at = datetime('now') WHERE id = ?`
+      ).run(row.id);
+    });
+    if (summary) ready.push(summary);
+  });
+  return ready;
+}
+
+async function processDueDeliveries(now = new Date()) {
+  const rows = db.prepare(
+    `SELECT * FROM whatsapp_deliveries
+     WHERE status IN ('queued','scheduled')
+       AND (scheduled_for IS NULL OR scheduled_for <= ?)
+     ORDER BY COALESCE(scheduled_for, created_at), id`
+  ).all(sqliteDateTime(now));
+  const ready = mergeScheduledDeliveries(rows);
+  for (const delivery of ready) {
+    // Sequential sending keeps ordering and avoids bursts against the Cloud API.
+    await sendWhatsAppMessage(delivery.id);
+  }
+  return ready.length;
+}
+
+async function retryDelivery(id) {
+  const delivery = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(id);
+  if (!delivery) return null;
+  if (delivery.status !== 'failed') return delivery;
+  db.prepare(
+    `UPDATE whatsapp_deliveries
+     SET status = 'queued', error_message = '', scheduled_for = NULL, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(id);
+  return sendWhatsAppMessage(id);
+}
+
+function handleInboundWhatsAppMessage(message) {
+  const phone = normalizeWhatsAppPhone(message?.from);
+  const text = String(message?.text?.body || '').trim().toLowerCase();
+  if (!phone || !text) return false;
+  const stop = ['stop', 'unsubscribe', 'إيقاف', 'ايقاف', 'أوقف', 'اوقف'].includes(text);
+  const start = ['start', 'subscribe', 'تفعيل', 'فعّل', 'فعل'].includes(text);
+  if (!stop && !start) return false;
+  const users = db.prepare(`SELECT id, phone FROM users`).all()
+    .filter((user) => normalizeWhatsAppPhone(user.phone) === phone);
+  users.forEach((user) => {
+    db.prepare(
+      `INSERT INTO whatsapp_recipient_preferences (user_id, whatsapp_enabled, consent_status)
+       VALUES (?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         whatsapp_enabled = excluded.whatsapp_enabled,
+         consent_status = excluded.consent_status,
+         updated_at = datetime('now')`
+    ).run(user.id, start ? 1 : 0, start ? 'granted' : 'denied');
+  });
+  return users.length > 0;
+}
+
+function hashPayload(value) {
+  return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+let schedulerStarted = false;
+function startNotificationScheduler() {
+  if (schedulerStarted || process.env.HALAQA_DISABLE_SCHEDULER === '1') return;
+  schedulerStarted = true;
+  const tick = () => {
+    processDueDeliveries().catch(() => {});
+    runDailyReminders().catch(() => {});
+  };
+  setTimeout(tick, 5000).unref?.();
+  setInterval(tick, 60 * 1000).unref?.();
+}
+
+async function runDailyReminders(now = new Date()) {
+  const iso = (date) => date.toISOString().slice(0, 10);
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+
+  db.prepare(`SELECT e.*, c.teacher_id, c.name AS circle_name FROM exams e LEFT JOIN circles c ON c.id = e.circle_id WHERE e.exam_date = ? AND e.status = 'scheduled'`)
+    .all(iso(tomorrow))
+    .forEach((exam) => {
+      if (exam.teacher_id) {
+        createNotification(exam.teacher_id, `تذكير: اختبار غداً — ${exam.title}`,
+          `النطاق: ${exam.scope}، الموعد: ${exam.exam_date} ${exam.exam_time || ''}.`, 'exam',
+          { role: 'teacher', eventType: 'exam_reminder', dedupeKey: `exam-reminder:${exam.id}:teacher` });
+      }
+    });
+
+  db.prepare(`SELECT p.*, s.full_name, s.circle_id, c.teacher_id FROM plans p JOIN students s ON s.id = p.student_id LEFT JOIN circles c ON c.id = s.circle_id WHERE p.end_date = ? AND p.status = 'active'`)
+    .all(iso(tomorrow))
+    .forEach((plan) => {
+      if (plan.teacher_id) {
+        createNotification(plan.teacher_id, `تنتهي خطة ${plan.full_name} غداً`,
+          `خطة «${plan.title}» تنتهي بتاريخ ${plan.end_date}، ونسبة الإنجاز ${plan.progress_percent}%.`, 'plan',
+          { role: 'teacher', eventType: 'plan_reminder', studentId: plan.student_id, dedupeKey: `plan-reminder:${plan.id}:teacher` });
+      }
+    });
+
+  if (now.getDate() >= 28) {
+    const month = iso(now).slice(0, 7);
+    db.prepare(
+      `SELECT c.id, c.name, c.teacher_id FROM circles c
+       LEFT JOIN monthly_reports r ON r.circle_id = c.id AND r.month = ?
+       WHERE r.circle_id IS NULL`
+    ).all(month).forEach((circle) => {
+      if (circle.teacher_id) {
+        createNotification(circle.teacher_id, `تذكير برفع تقرير ${month}`,
+          `لم يُرفع التقرير الشهري لحلقة ${circle.name} بعد.`, 'report',
+          { role: 'teacher', eventType: 'report_reminder', dedupeKey: `report-reminder:${circle.id}:${month}` });
+      }
+      notifyAdministration('تأخر رفع تقرير شهري',
+        `لم يُرفع تقرير شهر ${month} لحلقة ${circle.name} بعد.`,
+        { dedupeKey: `report-late:${circle.id}:${month}`, eventType: 'report_late', excludeUserId: circle.teacher_id });
+    });
+  }
+}
+
+module.exports = {
+  ALL_CATEGORIES,
+  normalizeWhatsAppPhone,
+  getNotificationSettings,
+  updateNotificationSettings,
+  createNotification,
+  queueWhatsAppDelivery,
+  sendWhatsAppMessage,
+  processDueDeliveries,
+  retryDelivery,
+  notifyAdministration,
+  notifyTeachers,
+  handleInboundWhatsAppMessage,
+  hashPayload,
+  startNotificationScheduler,
+  runDailyReminders,
+  nextAllowedSendAt,
+};
