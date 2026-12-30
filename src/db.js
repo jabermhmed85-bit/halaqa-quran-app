@@ -2,7 +2,7 @@ const path = require('path');
 const fs = require('fs');
 const { DatabaseSync } = require('node:sqlite');
 
-const DATA_DIR = path.join(__dirname, '..', 'data');
+const DATA_DIR = process.env.HALAQA_DATA_DIR || path.join(__dirname, '..', 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
@@ -307,6 +307,49 @@ function initSchema() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
       FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE SET NULL
     );
+    CREATE TABLE IF NOT EXISTS notification_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      enabled INTEGER NOT NULL DEFAULT 1,
+      parent_enabled INTEGER NOT NULL DEFAULT 1,
+      student_enabled INTEGER NOT NULL DEFAULT 0,
+      teacher_enabled INTEGER NOT NULL DEFAULT 1,
+      admin_enabled INTEGER NOT NULL DEFAULT 1,
+      delivery_mode TEXT NOT NULL DEFAULT 'instant' CHECK(delivery_mode IN ('instant','daily')),
+      send_from TEXT NOT NULL DEFAULT '07:00',
+      send_to TEXT NOT NULL DEFAULT '22:00',
+      daily_time TEXT NOT NULL DEFAULT '20:00',
+      aggregation_minutes INTEGER NOT NULL DEFAULT 0,
+      require_consent INTEGER NOT NULL DEFAULT 0,
+      repeated_absence_threshold INTEGER NOT NULL DEFAULT 3,
+      parent_categories TEXT NOT NULL DEFAULT 'attendance,recitation,review,exam,certificate,plan,activity,report,admin,general,followup',
+      student_categories TEXT NOT NULL DEFAULT 'attendance,recitation,review,exam,certificate,plan,activity,report,admin,general,followup',
+      teacher_categories TEXT NOT NULL DEFAULT 'attendance,recitation,review,exam,certificate,plan,activity,report,admin,general,followup',
+      admin_categories TEXT NOT NULL DEFAULT 'attendance,recitation,review,exam,certificate,plan,activity,report,admin,general,followup',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_recipient_preferences (
+      user_id INTEGER PRIMARY KEY,
+      whatsapp_enabled INTEGER NOT NULL DEFAULT 1,
+      consent_status TEXT NOT NULL DEFAULT 'unknown' CHECK(consent_status IN ('unknown','granted','denied')),
+      enabled_categories TEXT DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS followup_submissions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      student_id INTEGER NOT NULL,
+      date TEXT NOT NULL,
+      payload_hash TEXT NOT NULL,
+      result_json TEXT NOT NULL DEFAULT '{}',
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
   `);
 
   // أعمدة أضيفت لاحقاً: قواعد البيانات القائمة تحتفظ بسجلاتها كما هي.
@@ -350,188 +393,57 @@ function initSchema() {
   if (!userColumns.includes('privacy_who_can_chat')) db.exec(`ALTER TABLE users ADD COLUMN privacy_who_can_chat TEXT NOT NULL DEFAULT 'role'`);
   if (!userColumns.includes('privacy_group_invites')) db.exec(`ALTER TABLE users ADD COLUMN privacy_group_invites TEXT NOT NULL DEFAULT 'contacts'`);
   if (!userColumns.includes('blocked')) db.exec(`ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`);
-}
-
-function isCategoryEnabled(userId, category) {
-  const pref = db
-    .prepare(`SELECT enabled_categories FROM notification_preferences WHERE user_id = ?`)
-    .get(userId);
-  if (!pref) return true;
-  return String(pref.enabled_categories)
-    .split(',')
-    .map((v) => v.trim())
-    .includes(category);
-}
-
-function getDeferredSendAt(userId) {
-  const pref = db
-    .prepare(`SELECT quiet_from, quiet_to FROM notification_preferences WHERE user_id = ?`)
-    .get(userId);
-  if (!pref) return null;
-  const now = new Date();
-  const hhmm = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  const current = hhmm(now);
-  const from = pref.quiet_from || '22:00';
-  const to = pref.quiet_to || '07:00';
-  const inQuiet = from <= to
-    ? current >= from && current <= to
-    : current >= from || current <= to;
-  if (!inQuiet) return null;
-
-  const [hours, minutes] = String(to).split(':').map(Number);
-  const deferred = new Date(now);
-  if (from > to && current >= from) deferred.setDate(deferred.getDate() + 1);
-  else if (from <= to && current <= to) {
-    // same quiet window
+  // نظام إشعارات واتساب الذكي: أعمدة إضافية مع الحفاظ على السجلات القائمة.
+  const deliverySql = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='whatsapp_deliveries'`).get()?.sql || '';
+  if (!deliverySql.includes("'scheduled'")) {
+    db.exec(`
+      ALTER TABLE whatsapp_deliveries RENAME TO whatsapp_deliveries_old;
+      CREATE TABLE whatsapp_deliveries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        recipient_phone TEXT NOT NULL DEFAULT '',
+        notification_id INTEGER,
+        title TEXT NOT NULL DEFAULT '',
+        body TEXT NOT NULL,
+        provider_message_id TEXT DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued'
+          CHECK(status IN ('queued','scheduled','sent','delivered','read','failed','skipped')),
+        error_message TEXT DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+        FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE SET NULL
+      );
+      INSERT INTO whatsapp_deliveries
+        (id,user_id,recipient_phone,notification_id,title,body,provider_message_id,status,error_message,created_at,updated_at)
+      SELECT id,user_id,recipient_phone,notification_id,title,body,provider_message_id,status,error_message,created_at,updated_at
+      FROM whatsapp_deliveries_old;
+      DROP TABLE whatsapp_deliveries_old;
+    `);
   }
-  deferred.setHours(hours || 0, minutes || 0, 0, 0);
-  return deferred.toISOString().replace('T', ' ').slice(0, 19);
-}
+  const deliveryColumns = db.prepare(`PRAGMA table_info(whatsapp_deliveries)`).all().map((c) => c.name);
+  const addDeliveryColumn = (name, definition) => {
+    if (!deliveryColumns.includes(name)) db.exec(`ALTER TABLE whatsapp_deliveries ADD COLUMN ${name} ${definition}`);
+  };
+  addDeliveryColumn('recipient_name', `TEXT DEFAULT ''`);
+  addDeliveryColumn('recipient_role', `TEXT DEFAULT ''`);
+  addDeliveryColumn('student_id', `INTEGER`);
+  addDeliveryColumn('event_type', `TEXT DEFAULT ''`);
+  addDeliveryColumn('category', `TEXT DEFAULT 'general'`);
+  addDeliveryColumn('idempotency_key', `TEXT`);
+  addDeliveryColumn('attempt_count', `INTEGER NOT NULL DEFAULT 0`);
+  addDeliveryColumn('scheduled_for', `TEXT`);
+  addDeliveryColumn('document_url', `TEXT DEFAULT ''`);
+  addDeliveryColumn('is_correction', `INTEGER NOT NULL DEFAULT 0`);
+  db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_deliveries_idempotency
+           ON whatsapp_deliveries(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_whatsapp_deliveries_due
+           ON whatsapp_deliveries(status, scheduled_for)`);
+  db.prepare(`INSERT OR IGNORE INTO notification_settings (id) VALUES (1)`).run();
 
-function normalizeWhatsAppPhone(value) {
-  const digits = String(value || '').replace(/\D/g, '');
-  return digits.length >= 8 ? digits : '';
-}
-
-async function sendWhatsAppMessage(deliveryId) {
-  const delivery = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
-  if (!delivery) return;
-
-  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
-  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
-  if (!phoneNumberId || !accessToken) {
-    db.prepare(
-      `UPDATE whatsapp_deliveries
-       SET status = 'failed', error_message = 'لم يتم إعداد WhatsApp Business API', updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(deliveryId);
-    return;
-  }
-
-  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v22.0';
-  try {
-    const response = await fetch(
-      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
-      {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          to: delivery.recipient_phone,
-          type: 'text',
-          text: {
-            preview_url: false,
-            body: delivery.title
-              ? `${delivery.title}\n${delivery.body}`
-              : delivery.body,
-          },
-        }),
-      }
-    );
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error?.message || `خطأ WhatsApp (${response.status})`);
-    const providerMessageId = data.messages?.[0]?.id || '';
-    db.prepare(
-      `UPDATE whatsapp_deliveries
-       SET status = 'sent', provider_message_id = ?, error_message = '', updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(providerMessageId, deliveryId);
-  } catch (error) {
-    db.prepare(
-      `UPDATE whatsapp_deliveries
-       SET status = 'failed', error_message = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(String(error.message || 'تعذر إرسال الرسالة').slice(0, 500), deliveryId);
-  }
-}
-
-function queueWhatsAppNotification(userId, notificationId, title, body) {
-  const user = db.prepare(`SELECT phone FROM users WHERE id = ?`).get(userId);
-  let phone = normalizeWhatsAppPhone(user?.phone);
-  if (!phone) {
-    const guardian = db
-      .prepare(`SELECT guardian_phone FROM students WHERE parent_id = ? LIMIT 1`)
-      .get(userId);
-    phone = normalizeWhatsAppPhone(guardian?.guardian_phone);
-  }
-  if (!phone) return;
-
-  const result = db.prepare(
-    `INSERT INTO whatsapp_deliveries
-       (user_id, recipient_phone, notification_id, title, body, status)
-     VALUES (?, ?, ?, ?, ?, 'queued')`
-  ).run(userId, phone, notificationId, title, body);
-  sendWhatsAppMessage(Number(result.lastInsertRowid)).catch(() => {});
-}
-
-function createNotification(userId, title, body, category = 'general', options = {}) {
-  if (!userId) return;
-  if (!isCategoryEnabled(userId, category)) return;
-
-  const dedupeKey = options.dedupeKey ? String(options.dedupeKey) : '';
-  if (dedupeKey) {
-    const exists = db
-      .prepare(`SELECT 1 FROM notification_dispatches WHERE user_id = ? AND dedupe_key = ?`)
-      .get(userId, dedupeKey);
-    if (exists) return;
-  }
-
-  const sendAt = options.sendAt ? String(options.sendAt) : getDeferredSendAt(userId);
-  const notification = db.prepare(
-    `INSERT INTO notifications
-       (user_id, title, body, category, send_at, source_type, source_id)
-     VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`
-  ).run(
-    userId,
-    title,
-    body,
-    category,
-    sendAt,
-    options.sourceType || '',
-    options.sourceId ? Number(options.sourceId) : null
-  );
-
-  if (dedupeKey) {
-    db.prepare(
-      `INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`
-    ).run(userId, dedupeKey);
-  }
-  if (!sendAt) {
-    queueWhatsAppNotification(
-      userId,
-      Number(notification.lastInsertRowid),
-      String(title),
-      String(body)
-    );
-  }
 }
 
 initSchema();
 
-setInterval(() => {
-  db.prepare(
-    `SELECT n.*
-     FROM notifications n
-     LEFT JOIN whatsapp_deliveries w ON w.notification_id = n.id
-     WHERE n.send_at <= datetime('now')
-       AND w.id IS NULL
-       AND n.created_at >= datetime('now', '-24 hours')`
-  ).all().forEach((notification) => {
-    queueWhatsAppNotification(
-      notification.user_id,
-      notification.id,
-      notification.title,
-      notification.body
-    );
-  });
-}, 60 * 1000);
 
-module.exports = {
-  db,
-  DB_PATH,
-  createNotification,
-};
+module.exports = { db, DB_PATH };

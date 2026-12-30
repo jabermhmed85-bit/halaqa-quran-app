@@ -205,13 +205,100 @@ export async function renderRecitationView(container, ctx) {
     });
   }
 
+  function openFollowupModal() {
+    const surahOptions = SURAHS.map((surah) => `<option value="${surah.id}">${surah.id}. ${surah.name}</option>`).join('');
+    const partFields = (prefix, title) => `
+      <fieldset style="border:1px solid var(--border);border-radius:12px;padding:12px;">
+        <legend>${title}</legend>
+        <div class="form-grid">
+          <div class="form-group"><label class="form-label">الحالة</label>
+            <select class="form-control" name="${prefix}_status">
+              <option value="">غير مسجل</option><option value="done">تم</option><option value="not_done">لم يتم</option>
+            </select></div>
+          <div class="form-group"><label class="form-label">السورة</label>
+            <select class="form-control" name="${prefix}_surah_number">${surahOptions}</select></div>
+          <div class="form-group"><label class="form-label">من آية</label><input class="form-control" type="number" min="1" name="${prefix}_ayah_from" value="1"></div>
+          <div class="form-group"><label class="form-label">إلى آية</label><input class="form-control" type="number" min="1" name="${prefix}_ayah_to" value="10"></div>
+          <div class="form-group"><label class="form-label">التقييم</label>
+            <select class="form-control" name="${prefix}_grade">
+              <option value="excellent">ممتاز</option><option value="very_good">جيد جداً</option>
+              <option value="good">جيد</option><option value="needs_review">يحتاج إعادة</option>
+            </select></div>
+          <div class="form-group"><label class="form-label">الدرجة</label><input class="form-control" type="number" min="0" max="100" name="${prefix}_score" value="95"></div>
+        </div>
+      </fieldset>`;
+    openModal({
+      title: 'حفظ المتابعة المتكاملة',
+      bodyHtml: `
+        <form id="followup-form">
+          <div class="form-grid">
+            <div class="form-group full"><label class="form-label">الطالب</label>
+              <select class="form-control" name="student_id" required>
+                ${students.map((student) => `<option value="${student.id}">${escapeHtml(student.full_name)} — ${escapeHtml(student.circle_name || '')}</option>`).join('')}
+              </select></div>
+            <div class="form-group"><label class="form-label">التاريخ</label><input class="form-control" type="date" name="date" value="${todayIso()}" required></div>
+            <div class="form-group"><label class="form-label">الحضور</label>
+              <select class="form-control" name="attendance_status">
+                <option value="">غير مسجل</option><option value="present">حاضر</option>
+                <option value="absent">غائب</option><option value="late">متأخر</option><option value="excused">مستأذن بعذر</option>
+              </select></div>
+            <div class="form-group full"><label class="form-label">ملاحظة الحضور</label><input class="form-control" name="attendance_note"></div>
+            ${partFields('hifz', 'الحفظ الجديد')}
+            ${partFields('revision', 'المراجعة')}
+            <div class="form-group full"><label class="form-label">ملاحظات وتوجيهات</label><textarea class="form-control" name="notes"></textarea></div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-secondary" id="followup-cancel">إلغاء</button>
+            <button type="submit" class="btn btn-primary">${icons.check} حفظ المتابعة</button>
+          </div>
+        </form>`,
+      onMount: (root, close) => {
+        root.querySelector('#followup-cancel')?.addEventListener('click', close);
+        root.querySelector('#followup-form')?.addEventListener('submit', async (event) => {
+          event.preventDefault();
+          const form = new FormData(event.target);
+          const part = (prefix) => {
+            const surah = SURAHS.find((item) => item.id === Number(form.get(`${prefix}_surah_number`)));
+            return {
+              status: form.get(`${prefix}_status`),
+              surah_number: Number(form.get(`${prefix}_surah_number`)),
+              surah_name: surah?.name || '',
+              ayah_from: Number(form.get(`${prefix}_ayah_from`)),
+              ayah_to: Number(form.get(`${prefix}_ayah_to`)),
+              grade: form.get(`${prefix}_grade`),
+              score: Number(form.get(`${prefix}_score`)),
+            };
+          };
+          try {
+            await api.post('/followups', {
+              student_id: Number(form.get('student_id')),
+              date: form.get('date'),
+              attendance_status: form.get('attendance_status'),
+              attendance_note: form.get('attendance_note'),
+              hifz: part('hifz'),
+              revision: part('revision'),
+              notes: form.get('notes'),
+              idempotency_key: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+            });
+            showToast('تم حفظ المتابعة وإرسال إشعار واحد مجمّع');
+            close();
+            loadList();
+          } catch (error) {
+            showToast(error.message, 'error');
+          }
+        });
+      },
+    });
+  }
+
+
   container.innerHTML = `
     <div class="section-header">
       <div>
         <h2 class="section-title">التسميع والحفظ والمراجعة والتلاوة</h2>
         <p class="section-desc">توثيق دقيق للسور ونطاق الآيات والأخطاء وملاحظات التجويد مع تحديث تلقائي لتقدم الطالب</p>
       </div>
-      ${isTeacher ? `<button type="button" class="btn btn-primary" id="add-rec-btn">${icons.plus} تسجيل تسميع</button>` : ''}
+      ${isTeacher ? `<span style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn btn-primary" id="add-followup-btn">${icons.check} حفظ المتابعة</button><button type="button" class="btn btn-secondary" id="add-rec-btn">${icons.plus} تسجيل تسميع</button></span>` : ''}
     </div>
 
     <div class="filter-bar">
@@ -242,6 +329,7 @@ export async function renderRecitationView(container, ctx) {
   `;
 
   container.querySelector('#add-rec-btn')?.addEventListener('click', () => openLogModal());
+  container.querySelector('#add-followup-btn')?.addEventListener('click', () => openFollowupModal());
   container.querySelector('#rec-filter-type')?.addEventListener('change', (e) => {
     filterType = e.target.value;
     loadList();
