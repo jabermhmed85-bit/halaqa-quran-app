@@ -78,6 +78,7 @@ export async function renderStudentsView(container, ctx) {
                   <td>
                     <div style="display:flex; gap:4px;">
                       <button type="button" class="btn btn-secondary btn-sm" data-view-student="${s.id}">${icons.eye} الملف</button>
+                      ${s.guardian_phone ? `<a class="icon-btn" href="https://wa.me/${String(s.guardian_phone).replace(/\\D/g, '')}" target="_blank" rel="noopener" title="التواصل عبر واتساب">${icons.phone}</a>` : ''}
                       ${
                         isTeacher
                           ? `<button type="button" class="icon-btn" data-edit-student="${s.id}" title="تعديل">${icons.edit}</button>

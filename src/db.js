@@ -283,6 +283,30 @@ function initSchema() {
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS center_whatsapp_settings (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      phone TEXT NOT NULL DEFAULT '',
+      access_token_configured INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS whatsapp_deliveries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER,
+      recipient_phone TEXT NOT NULL,
+      notification_id INTEGER,
+      title TEXT NOT NULL DEFAULT '',
+      body TEXT NOT NULL,
+      provider_message_id TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'queued'
+        CHECK(status IN ('queued', 'sent', 'delivered', 'read', 'failed')),
+      error_message TEXT DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+      FOREIGN KEY (notification_id) REFERENCES notifications(id) ON DELETE SET NULL
+    );
   `);
 
   // أعمدة أضيفت لاحقاً: قواعد البيانات القائمة تحتفظ بسجلاتها كما هي.
@@ -364,6 +388,86 @@ function getDeferredSendAt(userId) {
   return deferred.toISOString().replace('T', ' ').slice(0, 19);
 }
 
+function normalizeWhatsAppPhone(value) {
+  const digits = String(value || '').replace(/\D/g, '');
+  return digits.length >= 8 ? digits : '';
+}
+
+async function sendWhatsAppMessage(deliveryId) {
+  const delivery = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+  if (!delivery) return;
+
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
+  if (!phoneNumberId || !accessToken) {
+    db.prepare(
+      `UPDATE whatsapp_deliveries
+       SET status = 'failed', error_message = 'لم يتم إعداد WhatsApp Business API', updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(deliveryId);
+    return;
+  }
+
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v22.0';
+  try {
+    const response = await fetch(
+      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: delivery.recipient_phone,
+          type: 'text',
+          text: {
+            preview_url: false,
+            body: delivery.title
+              ? `${delivery.title}\n${delivery.body}`
+              : delivery.body,
+          },
+        }),
+      }
+    );
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error?.message || `خطأ WhatsApp (${response.status})`);
+    const providerMessageId = data.messages?.[0]?.id || '';
+    db.prepare(
+      `UPDATE whatsapp_deliveries
+       SET status = 'sent', provider_message_id = ?, error_message = '', updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(providerMessageId, deliveryId);
+  } catch (error) {
+    db.prepare(
+      `UPDATE whatsapp_deliveries
+       SET status = 'failed', error_message = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(String(error.message || 'تعذر إرسال الرسالة').slice(0, 500), deliveryId);
+  }
+}
+
+function queueWhatsAppNotification(userId, notificationId, title, body) {
+  const user = db.prepare(`SELECT phone FROM users WHERE id = ?`).get(userId);
+  let phone = normalizeWhatsAppPhone(user?.phone);
+  if (!phone) {
+    const guardian = db
+      .prepare(`SELECT guardian_phone FROM students WHERE parent_id = ? LIMIT 1`)
+      .get(userId);
+    phone = normalizeWhatsAppPhone(guardian?.guardian_phone);
+  }
+  if (!phone) return;
+
+  const result = db.prepare(
+    `INSERT INTO whatsapp_deliveries
+       (user_id, recipient_phone, notification_id, title, body, status)
+     VALUES (?, ?, ?, ?, ?, 'queued')`
+  ).run(userId, phone, notificationId, title, body);
+  sendWhatsAppMessage(Number(result.lastInsertRowid)).catch(() => {});
+}
+
 function createNotification(userId, title, body, category = 'general', options = {}) {
   if (!userId) return;
   if (!isCategoryEnabled(userId, category)) return;
@@ -377,7 +481,7 @@ function createNotification(userId, title, body, category = 'general', options =
   }
 
   const sendAt = options.sendAt ? String(options.sendAt) : getDeferredSendAt(userId);
-  db.prepare(
+  const notification = db.prepare(
     `INSERT INTO notifications
        (user_id, title, body, category, send_at, source_type, source_id)
      VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`
@@ -396,9 +500,35 @@ function createNotification(userId, title, body, category = 'general', options =
       `INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`
     ).run(userId, dedupeKey);
   }
+  if (!sendAt) {
+    queueWhatsAppNotification(
+      userId,
+      Number(notification.lastInsertRowid),
+      String(title),
+      String(body)
+    );
+  }
 }
 
 initSchema();
+
+setInterval(() => {
+  db.prepare(
+    `SELECT n.*
+     FROM notifications n
+     LEFT JOIN whatsapp_deliveries w ON w.notification_id = n.id
+     WHERE n.send_at <= datetime('now')
+       AND w.id IS NULL
+       AND n.created_at >= datetime('now', '-24 hours')`
+  ).all().forEach((notification) => {
+    queueWhatsAppNotification(
+      notification.user_id,
+      notification.id,
+      notification.title,
+      notification.body
+    );
+  });
+}, 60 * 1000);
 
 module.exports = {
   db,

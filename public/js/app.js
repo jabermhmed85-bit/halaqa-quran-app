@@ -32,7 +32,7 @@ const NAV_ITEMS = [
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'الدروس والمتابعة' },
   { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'المتابعة والتواصل' },
   { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'المتابعة والتواصل', role: 'teacher' },
-  { id: 'messages', label: 'المحادثات والإشعارات', icon: 'message', section: 'المتابعة والتواصل' },
+  { id: 'messages', label: 'الإشعارات والتواصل', icon: 'phone', section: 'المتابعة والتواصل' },
 ];
 
 function getNavLabel(item) {
@@ -139,8 +139,8 @@ function renderShell() {
               <input type="search" id="platform-search-input" autocomplete="off" placeholder="ابحث في المنصة" aria-label="البحث في المنصة" />
               <div class="platform-search-results" id="platform-search-results" hidden></div>
             </div>
-            <button type="button" class="icon-btn" id="topbar-msg-btn" title="الرسائل">
-              ${icons.message}
+            <button type="button" class="icon-btn" id="topbar-msg-btn" title="واتساب وخدمة العملاء">
+              ${icons.phone}
               <span class="dot-badge" id="topbar-msg-badge" style="display:${unreadMessages > 0 ? 'grid' : 'none'}">${unreadMessages || ''}</span>
             </button>
             <button type="button" class="icon-btn" id="topbar-bell-btn" title="الإشعارات">
@@ -194,7 +194,7 @@ function renderShell() {
     navigate('messages', { initialTab: 'notifications' });
   });
   document.querySelector('#topbar-msg-btn')?.addEventListener('click', () => {
-    navigate('messages', { initialTab: 'chats' });
+    navigate('messages', { initialTab: 'service' });
   });
   document.querySelector('#topbar-theme-btn')?.addEventListener('click', () => {
     document.body.classList.toggle('dark-theme');

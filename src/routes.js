@@ -11,6 +11,11 @@ const {
 
 const router = express.Router();
 
+// تم إلغاء المحادثات الداخلية؛ التواصُل يتم عبر واتساب فقط.
+router.use(['/conversations', '/chat-profile', '/messages', '/contacts'], (_req, res) => {
+  res.status(410).json({ error: 'نظام المحادثات الداخلية غير متاح. يرجى استخدام واتساب.' });
+});
+
 function getToday() {
   return new Date().toISOString().slice(0, 10);
 }
@@ -158,19 +163,10 @@ router.get('/auth/me', requireAuth, (req, res) => {
   const unreadNotifications = db
     .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
     .get(req.user.id).cnt;
-  const unreadMessages = db
-    .prepare(`
-      SELECT COUNT(*) AS cnt
-      FROM conversation_members cm
-      JOIN conversation_messages m ON m.conversation_id = cm.conversation_id
-      WHERE cm.user_id = ? AND m.sender_id <> cm.user_id
-        AND m.id > cm.last_read_message_id
-    `)
-    .get(req.user.id).cnt;
   res.json({
     user: req.user,
     unreadNotifications,
-    unreadMessages,
+    unreadMessages: 0,
   });
 });
 
@@ -278,16 +274,6 @@ router.get('/dashboard', requireAuth, (req, res) => {
   const unreadNotifications = db
     .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
     .get(req.user.id).cnt;
-  const unreadMessages = db
-    .prepare(`
-      SELECT COUNT(*) AS cnt
-      FROM conversation_members cm
-      JOIN conversation_messages m ON m.conversation_id = cm.conversation_id
-      WHERE cm.user_id = ? AND m.sender_id <> cm.user_id
-        AND m.id > cm.last_read_message_id
-    `)
-    .get(req.user.id).cnt;
-
   res.json({
     today,
     role: req.user.role,
@@ -311,7 +297,7 @@ router.get('/dashboard', requireAuth, (req, res) => {
     studentsSummary,
     recentCertificates,
     unreadNotifications,
-    unreadMessages,
+    unreadMessages: 0,
   });
 });
 
@@ -2126,6 +2112,92 @@ router.put('/chat-privacy', requireAuth, (req, res) => {
 // ==========================================
 // NOTIFICATIONS (الإشعارات)
 // ==========================================
+
+router.get('/center-whatsapp', requireAuth, (req, res) => {
+  const setting = db
+    .prepare(`SELECT * FROM center_whatsapp_settings WHERE id = 1`)
+    .get();
+  res.json({
+    phone: setting?.phone || '',
+    api_configured: Boolean(
+      process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN
+    ),
+  });
+});
+
+router.put('/center-whatsapp', requireAuth, requireRole('teacher'), (req, res) => {
+  const phone = String(req.body?.phone || '').replace(/\D/g, '');
+  if (!phone) {
+    return res.status(400).json({ error: 'يرجى إدخال رقم واتساب الإدارة بصيغة دولية' });
+  }
+  db.prepare(
+    `INSERT INTO center_whatsapp_settings (id, phone, access_token_configured)
+     VALUES (1, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       phone = excluded.phone,
+       access_token_configured = excluded.access_token_configured,
+       updated_at = datetime('now')`
+  ).run(
+    phone,
+    process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN ? 1 : 0
+  );
+  res.json({ ok: true, phone });
+});
+
+router.get('/whatsapp-deliveries', requireAuth, requireRole('teacher'), (req, res) => {
+  const rows = db
+    .prepare(
+      `SELECT w.*, u.name AS recipient_name
+       FROM whatsapp_deliveries w
+       LEFT JOIN users u ON u.id = w.user_id
+       ORDER BY w.created_at DESC, w.id DESC
+       LIMIT 200`
+    )
+    .all();
+  res.json(rows);
+});
+
+router.get('/whatsapp/webhook', (req, res) => {
+  const verifyToken = process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '';
+  if (
+    verifyToken &&
+    req.query['hub.mode'] === 'subscribe' &&
+    req.query['hub.verify_token'] === verifyToken
+  ) {
+    return res.status(200).send(req.query['hub.challenge']);
+  }
+  res.sendStatus(403);
+});
+
+router.post('/whatsapp/webhook', (req, res) => {
+  const entries = req.body?.entry || [];
+  entries.forEach((entry) => {
+    (entry.changes || []).forEach((change) => {
+      (change.value?.statuses || []).forEach((status) => {
+        const providerId = String(status.id || '');
+        const mappedStatus =
+          status.status === 'read' ? 'read'
+          : status.status === 'delivered' ? 'delivered'
+          : status.status === 'sent' ? 'sent'
+          : status.status === 'failed' ? 'failed'
+          : null;
+        if (!providerId || !mappedStatus) return;
+        db.prepare(
+          `UPDATE whatsapp_deliveries
+           SET status = ?, error_message = ?, updated_at = datetime('now')
+           WHERE provider_message_id = ?`
+        ).run(
+          mappedStatus,
+          mappedStatus === 'failed'
+            ? String(status.errors?.[0]?.title || status.errors?.[0]?.message || 'فشل الإرسال').slice(0, 500)
+            : '',
+          providerId
+        );
+      });
+    });
+  });
+  res.sendStatus(200);
+});
 
 router.get('/notifications', requireAuth, (req, res) => {
   const rows = db
