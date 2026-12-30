@@ -49,20 +49,23 @@ export async function renderMessagesView(container, ctx) {
   function renderAnnouncement() {
     return `${user.role === 'teacher' ? `
         <div class="card" style="margin-bottom: 16px;">
-          <div class="card-header"><div>إرسال إعلان عام</div></div>
+          <div class="card-header"><div>إرسال رسالة واتساب جماعية</div></div>
           <form id="admin-announcement-form" class="form-grid">
             <label><span class="form-label">العنوان</span><input class="form-control" name="title" required maxlength="120"></label>
             <label><span class="form-label">النص</span><textarea class="form-control" name="body" rows="3" required maxlength="1000"></textarea></label>
             <label><span class="form-label">الفئة</span>
               <select class="form-control" name="audience">
-                <option value="general">جميع المستخدمين</option>
-                <option value="parent">جميع أولياء الأمور</option>
+                <option value="general">الجميع</option>
+                <option value="parents">أولياء الأمور</option>
+                <option value="students">الطلاب</option>
+                <option value="teachers">المعلمون / الإدارة</option>
                 <option value="circle_parents">أولياء أمر حلقة</option>
+                <option value="circle_students">طلاب حلقة</option>
               </select>
             </label>
             <label id="announcement-circle-field" style="display:none"><span class="form-label">الحلقة</span><select class="form-control" name="circle_id" id="announcement-circle"></select></label>
             <label><span class="form-label">وقت الجدولة (اختياري)</span><input class="form-control" name="send_at" type="datetime-local"></label>
-            <div><button class="btn btn-primary" type="submit">إرسال الإعلان</button></div>
+            <div><button class="btn btn-primary" type="submit">إرسال عبر واتساب</button></div>
           </form>
         </div>
       ` : ''}`;
@@ -227,17 +230,18 @@ export async function renderMessagesView(container, ctx) {
       const form = new FormData(event.currentTarget);
       const audience = form.get('audience');
       try {
-        await api.post('/notifications/send', {
+        const result = await api.post('/notifications/send', {
           audience,
-          circle_id: audience === 'circle_parents' ? form.get('circle_id') : undefined,
+          circle_id: ['circle_parents','circle_students'].includes(audience) ? form.get('circle_id') : undefined,
           title: form.get('title'),
           body: form.get('body'),
           category: 'admin',
           send_at: form.get('send_at') || undefined,
+          idempotency_key: crypto.randomUUID(),
         });
         await loadAll();
         render();
-        showToast('تم إرسال الإعلان بنجاح');
+        showToast(`تمت إضافة الرسالة إلى واتساب: ${result.queued || 0} مستلم، وتخطي ${result.skipped || 0}`);
       } catch (error) {
         showToast(error.message, 'error');
       }
@@ -301,8 +305,8 @@ export async function renderMessagesView(container, ctx) {
     audienceSelect?.addEventListener('change', async (event) => {
       const circleField = container.querySelector('#announcement-circle-field');
       if (!circleField) return;
-      circleField.style.display = event.target.value === 'circle_parents' ? 'block' : 'none';
-      if (event.target.value === 'circle_parents') {
+      circleField.style.display = ['circle_parents','circle_students'].includes(event.target.value) ? 'block' : 'none';
+      if (['circle_parents','circle_students'].includes(event.target.value)) {
         const circles = await api.get('/circles');
         const select = container.querySelector('#announcement-circle');
         if (select) select.innerHTML = circles.map((circle) => `<option value="${circle.id}">${escapeHtml(circle.name)}</option>`).join('');
