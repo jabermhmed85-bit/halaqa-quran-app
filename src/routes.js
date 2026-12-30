@@ -14,6 +14,7 @@ const {
   normalizeWhatsAppPhone,
   sendWhatsAppVerificationCode,
   startNotificationScheduler,
+  notificationTimeZone,
 } = require('./whatsapp-notifications');
 
 startNotificationScheduler();
@@ -2647,6 +2648,8 @@ router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, 
     access_token_configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
     webhook_verify_token_configured: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN),
     api_version: process.env.WHATSAPP_API_VERSION || 'v22.0',
+    sender_type: ['test', 'production'].includes(process.env.WHATSAPP_SENDER_TYPE) ? process.env.WHATSAPP_SENDER_TYPE : 'unknown',
+    time_zone: notificationTimeZone(),
     default_country_code: process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '967',
     templates_configured: templates,
     settings: {

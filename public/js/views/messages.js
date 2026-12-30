@@ -117,6 +117,8 @@ export async function renderMessagesView(container, ctx) {
         ${diagnostics ? `<div class="account-message ${diagnostics.api_configured && !diagnostics.dry_run ? '' : 'is-error'}">
           حالة الربط: ${diagnostics.api_configured ? 'مفاتيح WhatsApp Business API مضبوطة' : 'مفاتيح WhatsApp Business API غير مكتملة'}
           ${diagnostics.dry_run ? '، ووضع التجربة الجافة مفعّل فلن تصل رسائل حقيقية' : ''}.
+          نوع الرقم المرسل: ${diagnostics.sender_type === 'test' ? 'تجريبي من Meta؛ لا يصل إلا لأرقام اختبار مسجلة' : diagnostics.sender_type === 'production' ? 'إنتاجي' : 'غير مؤكد في متغيرات Railway'}.
+          توقيت الإرسال: ${escapeHtml(diagnostics.time_zone || 'Asia/Aden')}.
           إشعارات الطالب: ${diagnostics.settings.student_enabled ? 'مفعّلة' : 'موقوفة من الإعدادات'}.
           القوالب المعتمدة: ${Object.values(diagnostics.templates_configured || {}).some(Boolean) ? 'مضبوطة لبعض الفئات' : 'غير مضبوطة؛ الرسائل النصية خارج نافذة 24 ساعة قد تُرفض'}.
           <br>${escapeHtml(diagnostics.production_note || '')}
