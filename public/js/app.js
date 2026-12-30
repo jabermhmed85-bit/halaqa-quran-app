@@ -12,13 +12,12 @@ import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
 import { renderMonthlyView } from './views/monthly.js';
 import { renderMessagesView } from './views/messages.js';
+import { renderAccountView } from './views/account.js';
 
 const appEl = document.getElementById('app');
 
 let currentUser = null;
 let activeRoute = 'dashboard';
-let unreadNotifications = 0;
-let unreadMessages = 0;
 let routeExtra = {};
 
 const NAV_ITEMS = [
@@ -32,35 +31,14 @@ const NAV_ITEMS = [
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'الدروس والمتابعة' },
   { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'المتابعة والتواصل' },
   { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'المتابعة والتواصل', role: 'teacher' },
-  { id: 'messages', label: 'الإشعارات والتواصل', icon: 'phone', section: 'المتابعة والتواصل' },
+  { id: 'messages', label: 'واتساب والتواصل', icon: 'phone', section: 'المتابعة والتواصل' },
+  { id: 'account', label: 'إعدادات الحساب', icon: 'users', section: 'المتابعة والتواصل' },
 ];
 
 function getNavLabel(item) {
   if (item.id === 'students' && currentUser?.role === 'parent') return 'الأبناء';
   if (item.id === 'students' && currentUser?.role === 'student') return 'ملفي القرآني';
   return item.label;
-}
-
-function updateBadges(nCount, mCount) {
-  unreadNotifications = Number(nCount || 0);
-  unreadMessages = Number(mCount || 0);
-  const total = unreadNotifications + unreadMessages;
-
-  const sideBadge = document.querySelector('#nav-badge-messages');
-  if (sideBadge) {
-    sideBadge.textContent = total > 0 ? String(total) : '';
-    sideBadge.style.display = total > 0 ? 'inline-grid' : 'none';
-  }
-  const bellBadge = document.querySelector('#topbar-bell-badge');
-  if (bellBadge) {
-    bellBadge.textContent = unreadNotifications > 0 ? String(unreadNotifications) : '';
-    bellBadge.style.display = unreadNotifications > 0 ? 'grid' : 'none';
-  }
-  const msgBadge = document.querySelector('#topbar-msg-badge');
-  if (msgBadge) {
-    msgBadge.textContent = unreadMessages > 0 ? String(unreadMessages) : '';
-    msgBadge.style.display = unreadMessages > 0 ? 'grid' : 'none';
-  }
 }
 
 function closeSidebarMobile() {
@@ -70,7 +48,6 @@ function closeSidebarMobile() {
 
 function renderShell() {
   const sections = [...new Set(NAV_ITEMS.map((i) => i.section))];
-  const totalBadge = unreadNotifications + unreadMessages;
   const activeItem = NAV_ITEMS.find((i) => i.id === activeRoute) || NAV_ITEMS[0];
 
   appEl.innerHTML = `
@@ -96,11 +73,6 @@ function renderShell() {
               <button type="button" class="nav-item ${activeRoute === item.id ? 'active' : ''}" data-route="${item.id}">
                 ${icons[item.icon]}
                 <span>${getNavLabel(item)}</span>
-                ${
-                  item.id === 'messages'
-                    ? `<span class="nav-badge" id="nav-badge-messages" style="display:${totalBadge > 0 ? 'inline-grid' : 'none'}">${totalBadge || ''}</span>`
-                    : ''
-                }
               </button>
             `
               )
@@ -141,11 +113,6 @@ function renderShell() {
             </div>
             <button type="button" class="icon-btn" id="topbar-msg-btn" title="واتساب وخدمة العملاء">
               ${icons.phone}
-              <span class="dot-badge" id="topbar-msg-badge" style="display:${unreadMessages > 0 ? 'grid' : 'none'}">${unreadMessages || ''}</span>
-            </button>
-            <button type="button" class="icon-btn" id="topbar-bell-btn" title="الإشعارات">
-              ${icons.bell}
-              <span class="dot-badge" id="topbar-bell-badge" style="display:${unreadNotifications > 0 ? 'grid' : 'none'}">${unreadNotifications || ''}</span>
             </button>
             <button type="button" class="icon-btn" id="topbar-theme-btn" title="تغيير المظهر">
               ${icons.moon}
@@ -190,9 +157,6 @@ function renderShell() {
   });
   document.querySelector('#sidebar-backdrop')?.addEventListener('click', closeSidebarMobile);
 
-  document.querySelector('#topbar-bell-btn')?.addEventListener('click', () => {
-    navigate('messages', { initialTab: 'notifications' });
-  });
   document.querySelector('#topbar-msg-btn')?.addEventListener('click', () => {
     navigate('messages', { initialTab: 'service' });
   });
@@ -277,8 +241,12 @@ async function navigate(route, extra = {}) {
   const ctx = {
     user: currentUser,
     navigate,
-    updateBadges,
     initialTab: routeExtra.initialTab,
+    onUserUpdated: (account) => {
+      currentUser = { ...currentUser, ...account };
+      const nameEl = document.querySelector('.user-pill-name');
+      if (nameEl) nameEl.textContent = currentUser.name;
+    },
   };
 
   try {
@@ -316,6 +284,9 @@ async function navigate(route, extra = {}) {
       case 'messages':
         await renderMessagesView(viewRoot, ctx);
         break;
+      case 'account':
+        await renderAccountView(viewRoot, ctx);
+        break;
       default:
         await renderDashboardView(viewRoot, ctx);
     }
@@ -351,8 +322,6 @@ async function boot() {
   try {
     const me = await api.get('/auth/me');
     currentUser = me.user;
-    unreadNotifications = me.unreadNotifications || 0;
-    unreadMessages = me.unreadMessages || 0;
     renderShell();
     await navigate('dashboard');
   } catch {

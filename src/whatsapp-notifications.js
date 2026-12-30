@@ -7,8 +7,16 @@ const ALL_CATEGORIES = [
 ];
 
 function normalizeWhatsAppPhone(value) {
-  const digits = String(value || '').replace(/\D/g, '');
-  return digits.length >= 8 ? digits : '';
+  let digits = String(value || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  const defaultCountryCode = String(process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '967').replace(/\D/g, '');
+  // Yemeni numbers are commonly saved locally as 7XXXXXXXX; Meta requires E.164 without '+'.
+  if (defaultCountryCode && digits.length === 9 && digits.startsWith('7')) {
+    digits = `${defaultCountryCode}${digits}`;
+  } else if (defaultCountryCode && digits.length === 10 && digits.startsWith('07')) {
+    digits = `${defaultCountryCode}${digits.slice(1)}`;
+  }
+  return digits.length >= 9 && digits.length <= 15 ? digits : '';
 }
 
 function parseCategories(value) {
@@ -234,7 +242,8 @@ async function sendWhatsAppMessage(deliveryId) {
   if (process.env.WHATSAPP_DRY_RUN === '1') {
     db.prepare(
       `UPDATE whatsapp_deliveries
-       SET status = 'sent', provider_message_id = ?, error_message = '',
+       SET status = 'sent', provider_message_id = ?, error_message = '', provider_error_code = '', provider_error_subcode = '',
+           accepted_at = datetime('now'), last_attempt_at = datetime('now'),
            attempt_count = attempt_count + 1, updated_at = datetime('now')
        WHERE id = ?`
     ).run(`dry-run-${delivery.id}`, deliveryId);
@@ -296,7 +305,7 @@ async function sendWhatsAppMessage(deliveryId) {
 
   try {
     const response = await fetch(
-      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+      `${process.env.WHATSAPP_API_BASE_URL || 'https://graph.facebook.com'}/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
       {
         method: 'POST',
         headers: {
@@ -307,26 +316,76 @@ async function sendWhatsAppMessage(deliveryId) {
       }
     );
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error?.message || `خطأ WhatsApp (${response.status})`);
+    if (!response.ok) {
+      const error = new Error(data.error?.message || `خطأ WhatsApp (${response.status})`);
+      error.providerCode = data.error?.code ? String(data.error.code) : String(response.status);
+      error.providerSubcode = data.error?.error_subcode ? String(data.error.error_subcode) : '';
+      throw error;
+    }
     db.prepare(
       `UPDATE whatsapp_deliveries
-       SET status = 'sent', provider_message_id = ?, error_message = '',
+       SET status = 'sent', provider_message_id = ?, error_message = '', provider_error_code = '', provider_error_subcode = '',
+           accepted_at = datetime('now'), last_attempt_at = datetime('now'),
            attempt_count = attempt_count + 1, updated_at = datetime('now')
        WHERE id = ?`
     ).run(data.messages?.[0]?.id || '', deliveryId);
   } catch (error) {
-    markDeliveryFailed(delivery, String(error.message || 'تعذر إرسال الرسالة').slice(0, 500));
+    markDeliveryFailed(delivery, String(error.message || 'تعذر إرسال الرسالة').slice(0, 500), error.providerCode, error.providerSubcode);
   }
   return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
 }
 
-function markDeliveryFailed(delivery, message) {
+async function sendWhatsAppVerificationCode(phone, code) {
+  const recipient = normalizeWhatsAppPhone(phone);
+  if (!recipient) throw new Error('رقم واتساب غير صحيح');
+  if (process.env.WHATSAPP_DRY_RUN === '1') return { dryRun: true };
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
+  if (!phoneNumberId || !accessToken) throw new Error('لم يتم إعداد WhatsApp Business API لإرسال رمز التحقق');
+  const apiVersion = process.env.WHATSAPP_API_VERSION || 'v22.0';
+  const templateName = process.env.WHATSAPP_TEMPLATE_PHONE_VERIFICATION || '';
+  const payload = templateName ? {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: recipient,
+    type: 'template',
+    template: {
+      name: templateName,
+      language: { code: process.env.WHATSAPP_TEMPLATE_LANGUAGE || 'ar' },
+      components: [{ type: 'body', parameters: [{ type: 'text', text: String(code) }] }],
+    },
+  } : {
+    messaging_product: 'whatsapp',
+    recipient_type: 'individual',
+    to: recipient,
+    type: 'text',
+    text: {
+      preview_url: false,
+      body: `رمز التحقق لتحديث رقم واتساب في منصة سجل متابعة الحلقة النموذجية هو: ${code}\nينتهي خلال 10 دقائق. لا تشارك الرمز مع أي شخص.`,
+    },
+  };
+  const response = await fetch(
+    `${process.env.WHATSAPP_API_BASE_URL || 'https://graph.facebook.com'}/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+    {
+      method: 'POST',
+      headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(`${data.error?.message || 'تعذر إرسال رمز التحقق عبر واتساب'}${data.error?.code ? ` (رمز خطأ واتساب: ${data.error.code})` : ''}`);
+  return { providerMessageId: data.messages?.[0]?.id || '' };
+}
+
+
+function markDeliveryFailed(delivery, message, providerCode = '', providerSubcode = '') {
   db.prepare(
     `UPDATE whatsapp_deliveries
-     SET status = 'failed', error_message = ?, attempt_count = attempt_count + 1,
-         updated_at = datetime('now')
+     SET status = 'failed', error_message = ?, provider_error_code = ?, provider_error_subcode = ?,
+         failed_at = datetime('now'), last_attempt_at = datetime('now'),
+         attempt_count = attempt_count + 1, updated_at = datetime('now')
      WHERE id = ?`
-  ).run(message, delivery.id);
+  ).run(message, String(providerCode || ''), String(providerSubcode || ''), delivery.id);
   // Alert administration once per failed delivery, without alerting about admin alerts themselves.
   if (delivery.event_type !== 'delivery_failure') {
     notifyAdministration(
@@ -500,7 +559,7 @@ async function retryDelivery(id) {
   if (delivery.status !== 'failed') return delivery;
   db.prepare(
     `UPDATE whatsapp_deliveries
-     SET status = 'queued', error_message = '', scheduled_for = NULL, updated_at = datetime('now')
+     SET status = 'queued', error_message = '', provider_error_code = '', provider_error_subcode = '', failed_at = NULL, scheduled_for = NULL, updated_at = datetime('now')
      WHERE id = ?`
   ).run(id);
   return sendWhatsAppMessage(id);
@@ -596,6 +655,7 @@ module.exports = {
   createNotification,
   queueWhatsAppDelivery,
   sendWhatsAppMessage,
+  sendWhatsAppVerificationCode,
   processDueDeliveries,
   retryDelivery,
   notifyAdministration,

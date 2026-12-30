@@ -337,6 +337,18 @@ function initSchema() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS phone_verifications (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      phone TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
     CREATE TABLE IF NOT EXISTS followup_submissions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       idempotency_key TEXT NOT NULL UNIQUE,
@@ -393,6 +405,9 @@ function initSchema() {
   if (!userColumns.includes('privacy_who_can_chat')) db.exec(`ALTER TABLE users ADD COLUMN privacy_who_can_chat TEXT NOT NULL DEFAULT 'role'`);
   if (!userColumns.includes('privacy_group_invites')) db.exec(`ALTER TABLE users ADD COLUMN privacy_group_invites TEXT NOT NULL DEFAULT 'contacts'`);
   if (!userColumns.includes('blocked')) db.exec(`ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0`);
+  if (!userColumns.includes('phone_verified_at')) db.exec(`ALTER TABLE users ADD COLUMN phone_verified_at TEXT`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_phone_verifications_user_created
+           ON phone_verifications(user_id, created_at DESC)`);
   // نظام إشعارات واتساب الذكي: أعمدة إضافية مع الحفاظ على السجلات القائمة.
   const deliverySql = db.prepare(`SELECT sql FROM sqlite_master WHERE type='table' AND name='whatsapp_deliveries'`).get()?.sql || '';
   if (!deliverySql.includes("'scheduled'")) {
@@ -435,6 +450,13 @@ function initSchema() {
   addDeliveryColumn('scheduled_for', `TEXT`);
   addDeliveryColumn('document_url', `TEXT DEFAULT ''`);
   addDeliveryColumn('is_correction', `INTEGER NOT NULL DEFAULT 0`);
+  addDeliveryColumn('provider_error_code', `TEXT DEFAULT ''`);
+  addDeliveryColumn('provider_error_subcode', `TEXT DEFAULT ''`);
+  addDeliveryColumn('accepted_at', `TEXT`);
+  addDeliveryColumn('delivered_at', `TEXT`);
+  addDeliveryColumn('read_at', `TEXT`);
+  addDeliveryColumn('failed_at', `TEXT`);
+  addDeliveryColumn('last_attempt_at', `TEXT`);
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_whatsapp_deliveries_idempotency
            ON whatsapp_deliveries(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_whatsapp_deliveries_due
