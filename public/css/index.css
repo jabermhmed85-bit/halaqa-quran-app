@@ -2517,3 +2517,44 @@ body.dark-theme .chat-day-divider span {
     page-break-inside: avoid;
   }
 }
+
+
+/* إعدادات الحساب */
+.account-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.account-form .form-group { margin-bottom: 0; }
+.account-message {
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface-soft);
+  color: var(--emerald-900);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  font-weight: 600;
+}
+.account-message.is-error {
+  color: var(--status-danger);
+  background: var(--status-danger-bg);
+}
+.password-field {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.password-field .form-control { flex: 1; min-width: 0; }
+.password-toggle { flex: 0 0 auto; }
+.account-steps {
+  margin: 8px 0 16px;
+  padding-inline-start: 22px;
+  line-height: 1.9;
+  color: var(--ink-secondary);
+}
+@media (max-width: 800px) {
+  .account-grid { grid-template-columns: 1fr; }
+  .account-form { grid-template-columns: 1fr; }
+  .account-form .form-group.full { grid-column: auto; }
+}

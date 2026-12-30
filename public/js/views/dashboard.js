@@ -10,10 +10,9 @@ import {
 } from '../ui.js';
 
 export async function renderDashboardView(container, ctx) {
-  const { user, navigate, updateBadges } = ctx;
+  const { user, navigate } = ctx;
   container.innerHTML = `<div class="empty-state">جاري تحميل لوحة المتابعة...</div>`;
   const data = await api.get('/dashboard');
-  updateBadges(data.unreadNotifications, data.unreadMessages);
 
   const isTeacher = user.role === 'teacher';
   const isParent = user.role === 'parent';

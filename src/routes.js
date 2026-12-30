@@ -1,4 +1,5 @@
 const express = require('express');
+const crypto = require('crypto');
 const { db } = require('./db');
 const {
   createNotification,
@@ -11,6 +12,7 @@ const {
   handleInboundWhatsAppMessage,
   hashPayload,
   normalizeWhatsAppPhone,
+  sendWhatsAppVerificationCode,
   startNotificationScheduler,
 } = require('./whatsapp-notifications');
 
@@ -221,6 +223,225 @@ router.get('/auth/me', requireAuth, (req, res) => {
     unreadNotifications,
     unreadMessages: 0,
   });
+});
+
+
+// ==========================================
+// ACCOUNT SETTINGS (إعدادات الحساب)
+// ==========================================
+
+function accountView(userId) {
+  const user = db.prepare(
+    `SELECT id, name, email, role, phone, avatar_url, phone_verified_at, created_at
+     FROM users WHERE id = ?`
+  ).get(userId);
+  if (!user) return null;
+  const pending = db.prepare(
+    `SELECT phone, expires_at FROM phone_verifications
+     WHERE user_id = ? AND consumed_at IS NULL AND expires_at > datetime('now')
+     ORDER BY id DESC LIMIT 1`
+  ).get(userId);
+  return {
+    ...user,
+    phone_verified: Boolean(user.phone && user.phone_verified_at),
+    pending_phone: pending?.phone || '',
+    pending_phone_expires_at: pending?.expires_at || null,
+  };
+}
+
+function rejectAccountPrivilegeFields(body, res) {
+  const forbidden = ['id', 'user_id', 'role', 'password_hash', 'blocked'];
+  if (forbidden.some((field) => Object.prototype.hasOwnProperty.call(body || {}, field))) {
+    res.status(403).json({ error: 'لا يمكنك تغيير صلاحيات الحساب أو بيانات مستخدم آخر من إعدادات الحساب' });
+    return true;
+  }
+  return false;
+}
+
+function requireCurrentPassword(userId, password, res) {
+  const user = db.prepare(`SELECT password_hash FROM users WHERE id = ?`).get(userId);
+  if (!password || !user || !verifyPassword(password, user.password_hash)) {
+    res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة' });
+    return false;
+  }
+  return true;
+}
+
+router.get('/account', requireAuth, (req, res) => {
+  const account = accountView(req.user.id);
+  if (!account) return res.status(404).json({ error: 'الحساب غير موجود' });
+  res.json({ account });
+});
+
+router.put('/account/profile', requireAuth, (req, res) => {
+  if (rejectAccountPrivilegeFields(req.body, res)) return;
+  if (!requireCurrentPassword(req.user.id, req.body?.current_password, res)) return;
+  const current = accountView(req.user.id);
+  const name = req.body?.name === undefined ? current.name : String(req.body.name).trim();
+  const email = req.body?.email === undefined ? current.email : String(req.body.email).trim().toLowerCase();
+  const avatarUrl = req.body?.avatar_url === undefined ? current.avatar_url || '' : String(req.body.avatar_url).trim();
+  if (name.length < 2 || name.length > 120) {
+    return res.status(400).json({ error: 'يرجى إدخال اسم صحيح بين حرفين و120 حرفًا' });
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return res.status(400).json({ error: 'يرجى إدخال بريد إلكتروني صحيح' });
+  }
+  if (avatarUrl && (!/^https?:\/\//i.test(avatarUrl) || avatarUrl.length > 1000)) {
+    return res.status(400).json({ error: 'رابط الصورة الشخصية غير صحيح' });
+  }
+  const duplicate = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ? AND id <> ?`).get(email, req.user.id);
+  if (duplicate) return res.status(409).json({ error: 'هذا البريد الإلكتروني مستخدم في حساب آخر' });
+  db.exec('BEGIN');
+  try {
+    db.prepare(`UPDATE users SET name = ?, email = ?, avatar_url = ? WHERE id = ?`)
+      .run(name, email, avatarUrl, req.user.id);
+    // Keep linked display names consistent without touching roles or other accounts.
+    db.prepare(`UPDATE students SET full_name = ? WHERE user_id = ?`).run(name, req.user.id);
+    db.prepare(`UPDATE students SET guardian_name = ? WHERE parent_id = ?`).run(name, req.user.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  res.json({ ok: true, account: accountView(req.user.id) });
+});
+
+function verificationCodeHash(userId, phone, code) {
+  return crypto.createHash('sha256').update(`${userId}:${phone}:${code}`).digest('hex');
+}
+
+router.post('/account/phone/request-verification', requireAuth, async (req, res) => {
+  if (rejectAccountPrivilegeFields(req.body, res)) return;
+  if (!requireCurrentPassword(req.user.id, req.body?.current_password, res)) return;
+  const phone = normalizeWhatsAppPhone(req.body?.phone);
+  if (!phone || phone.length < 9 || phone.length > 15) {
+    return res.status(400).json({ error: 'يرجى إدخال رقم هاتف صحيح بصيغة دولية، مثال: 9677XXXXXXXX' });
+  }
+  const current = accountView(req.user.id);
+  if (normalizeWhatsAppPhone(current.phone) === phone && current.phone_verified) {
+    return res.status(400).json({ error: 'هذا هو رقم واتساب المعتمد الحالي في حسابك' });
+  }
+  const duplicate = db.prepare(`SELECT id FROM users WHERE id <> ?`).all(req.user.id)
+    .some((row) => normalizeWhatsAppPhone(db.prepare(`SELECT phone FROM users WHERE id = ?`).get(row.id)?.phone) === phone);
+  if (duplicate) return res.status(409).json({ error: 'هذا الرقم مرتبط بحساب آخر، تواصل مع الإدارة إذا كان الرقم لك' });
+
+  const recent = db.prepare(
+    `SELECT created_at FROM phone_verifications
+     WHERE user_id = ? ORDER BY id DESC LIMIT 1`
+  ).get(req.user.id);
+  if (recent && Date.now() - new Date(`${recent.created_at.replace(' ', 'T')}Z`).getTime() < 60 * 1000) {
+    return res.status(429).json({ error: 'انتظر دقيقة قبل طلب رمز تحقق جديد' });
+  }
+  const hourly = db.prepare(
+    `SELECT COUNT(*) AS cnt FROM phone_verifications
+     WHERE user_id = ? AND created_at > datetime('now', '-1 hour')`
+  ).get(req.user.id).cnt;
+  if (hourly >= 3) {
+    return res.status(429).json({ error: 'تم تجاوز حد طلبات رمز التحقق لهذه الساعة، حاول لاحقًا' });
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19);
+  db.prepare(`UPDATE phone_verifications SET consumed_at = datetime('now') WHERE user_id = ? AND consumed_at IS NULL`)
+    .run(req.user.id);
+  const inserted = db.prepare(
+    `INSERT INTO phone_verifications (user_id, phone, code_hash, expires_at) VALUES (?, ?, ?, ?)`
+  ).run(req.user.id, phone, verificationCodeHash(req.user.id, phone, code), expiresAt);
+  try {
+    await sendWhatsAppVerificationCode(phone, code);
+  } catch (error) {
+    db.prepare(`UPDATE phone_verifications SET consumed_at = datetime('now') WHERE id = ?`)
+      .run(Number(inserted.lastInsertRowid));
+    return res.status(503).json({ error: error.message || 'تعذر إرسال رمز التحقق عبر واتساب' });
+  }
+  const payload = {
+    ok: true,
+    phone,
+    expires_at: expiresAt,
+    message: 'أرسلنا رمز تحقق إلى الرقم الجديد عبر واتساب. لن يتغير رقم حسابك حتى تدخل الرمز الصحيح.',
+  };
+  // Test-only escape hatch: both flags are required and it is never set in production.
+  if (process.env.WHATSAPP_DRY_RUN === '1' && process.env.ACCOUNT_PHONE_VERIFICATION_DEBUG_CODE === '1') {
+    payload.debug_code = code;
+  }
+  res.status(202).json(payload);
+});
+
+router.post('/account/phone/verify', requireAuth, (req, res) => {
+  if (rejectAccountPrivilegeFields(req.body, res)) return;
+  const phone = normalizeWhatsAppPhone(req.body?.phone);
+  const code = String(req.body?.code || '').trim();
+  if (!phone || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ error: 'يرجى إدخال الرقم ورمز التحقق المكوّن من 6 أرقام' });
+  }
+  const verification = db.prepare(
+    `SELECT * FROM phone_verifications
+     WHERE user_id = ? AND phone = ? AND consumed_at IS NULL
+     ORDER BY id DESC LIMIT 1`
+  ).get(req.user.id, phone);
+  if (!verification) return res.status(400).json({ error: 'لا يوجد طلب تحقق لهذا الرقم، اطلب رمزًا جديدًا' });
+  if (new Date(`${verification.expires_at.replace(' ', 'T')}Z`).getTime() <= Date.now()) {
+    db.prepare(`UPDATE phone_verifications SET consumed_at = datetime('now') WHERE id = ?`).run(verification.id);
+    return res.status(400).json({ error: 'انتهت صلاحية رمز التحقق، اطلب رمزًا جديدًا' });
+  }
+  if (verification.attempts >= 5) {
+    db.prepare(`UPDATE phone_verifications SET consumed_at = datetime('now') WHERE id = ?`).run(verification.id);
+    return res.status(429).json({ error: 'تم تجاوز عدد محاولات التحقق، اطلب رمزًا جديدًا' });
+  }
+  const expected = Buffer.from(verification.code_hash, 'hex');
+  const actual = Buffer.from(verificationCodeHash(req.user.id, phone, code), 'hex');
+  if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) {
+    db.prepare(`UPDATE phone_verifications SET attempts = attempts + 1 WHERE id = ?`).run(verification.id);
+    return res.status(400).json({ error: 'رمز التحقق غير صحيح' });
+  }
+  const duplicate = db.prepare(`SELECT id, phone FROM users WHERE id <> ?`).all(req.user.id)
+    .some((row) => normalizeWhatsAppPhone(row.phone) === phone);
+  if (duplicate) return res.status(409).json({ error: 'هذا الرقم أصبح مرتبطًا بحساب آخر، تواصل مع الإدارة' });
+
+  db.exec('BEGIN');
+  try {
+    db.prepare(`UPDATE users SET phone = ?, phone_verified_at = datetime('now') WHERE id = ?`)
+      .run(phone, req.user.id);
+    // A verified parent account number is also the guardian WhatsApp number for linked children.
+    db.prepare(`UPDATE students SET guardian_phone = ? WHERE parent_id = ?`).run(phone, req.user.id);
+    db.prepare(`UPDATE phone_verifications SET consumed_at = datetime('now') WHERE id = ?`).run(verification.id);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  res.json({ ok: true, account: accountView(req.user.id), message: 'تم التحقق من الرقم وتحديث رقم واتساب المرتبط بحسابك' });
+});
+
+router.put('/account/password', requireAuth, (req, res) => {
+  if (rejectAccountPrivilegeFields(req.body, res)) return;
+  const currentPassword = String(req.body?.current_password || '');
+  const newPassword = String(req.body?.new_password || '');
+  const confirmPassword = String(req.body?.confirm_password || '');
+  if (!currentPassword || !newPassword || !confirmPassword) {
+    return res.status(400).json({ error: 'يرجى تعبئة كلمة المرور الحالية والجديدة وتأكيدها' });
+  }
+  if (!requireCurrentPassword(req.user.id, currentPassword, res)) return;
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل' });
+  }
+  if (newPassword !== confirmPassword) {
+    return res.status(400).json({ error: 'كلمة المرور الجديدة وتأكيدها غير متطابقين' });
+  }
+  if (newPassword === currentPassword) {
+    return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تختلف عن الحالية' });
+  }
+  db.exec('BEGIN');
+  try {
+    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(hashPassword(newPassword), req.user.id);
+    // Keep this session, revoke the account's other sessions.
+    db.prepare(`DELETE FROM sessions WHERE user_id = ? AND token <> ?`).run(req.user.id, req.token);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  res.json({ ok: true, message: 'تم تغيير كلمة المرور بنجاح' });
 });
 
 // ==========================================
@@ -2397,7 +2618,56 @@ router.put('/center-whatsapp', requireAuth, requireRole('teacher'), (req, res) =
   res.json({ ok: true, phone });
 });
 
-router.get('/whatsapp-deliveries', requireAuth, requireRole('teacher'), (req, res) => {
+router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, res) => {
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  const settings = getNotificationSettings();
+  const counts = db.prepare(`SELECT status, COUNT(*) AS count FROM whatsapp_deliveries GROUP BY status`).all();
+  const lastFailure = db.prepare(
+    `SELECT recipient_name, recipient_phone, recipient_role, event_type, category,
+            error_message, provider_error_code, provider_error_subcode, failed_at, updated_at
+     FROM whatsapp_deliveries WHERE status = 'failed'
+     ORDER BY COALESCE(failed_at, updated_at) DESC, id DESC LIMIT 1`
+  ).get() || null;
+  const templates = {};
+  ['followup','attendance','recitation','review','exam','plan','activity','report','certificate','admin','general','phone_verification']
+    .forEach((category) => {
+      templates[category] = Boolean(
+        process.env[`WHATSAPP_TEMPLATE_${category.toUpperCase()}`] || process.env.WHATSAPP_TEMPLATE_NAME
+      );
+    });
+  let databaseOk = true;
+  try { db.prepare(`SELECT 1`).get(); } catch { databaseOk = false; }
+  res.json({
+    server_ok: true,
+    database_ok: databaseOk,
+    dry_run: process.env.WHATSAPP_DRY_RUN === '1',
+    api_configured: Boolean(phoneNumberId && process.env.WHATSAPP_ACCESS_TOKEN),
+    phone_number_id_configured: Boolean(phoneNumberId),
+    phone_number_id_suffix: phoneNumberId ? phoneNumberId.slice(-4) : '',
+    access_token_configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
+    webhook_verify_token_configured: Boolean(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN),
+    api_version: process.env.WHATSAPP_API_VERSION || 'v22.0',
+    default_country_code: process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '967',
+    templates_configured: templates,
+    settings: {
+      enabled: Boolean(settings.enabled),
+      parent_enabled: Boolean(settings.parent_enabled),
+      student_enabled: Boolean(settings.student_enabled),
+      teacher_enabled: Boolean(settings.teacher_enabled),
+      admin_enabled: Boolean(settings.admin_enabled),
+      delivery_mode: settings.delivery_mode,
+      send_from: settings.send_from,
+      send_to: settings.send_to,
+      aggregation_minutes: settings.aggregation_minutes,
+      require_consent: Boolean(settings.require_consent),
+    },
+    delivery_counts: counts,
+    last_failure: lastFailure,
+    production_note: 'إذا كان الرقم المرسل منه رقم اختبار من Meta فلن تصل الرسائل إلا إلى أرقام اختبار مسجلة. للإنتاج يلزم رقم واتساب أعمال حقيقي وقوالب معتمدة للرسائل التي تبدأها المنصة خارج نافذة 24 ساعة.',
+  });
+});
+
+router.get('/whatsapp-deliveries' , requireAuth, requireRole('teacher'), (req, res) => {
   const status = String(req.query.status || '');
   const rows = db
     .prepare(
@@ -2506,15 +2776,24 @@ router.post('/whatsapp/webhook', (req, res) => {
           : status.status === 'failed' ? 'failed'
           : null;
         if (!providerId || !mappedStatus) return;
+        const providerError = status.errors?.[0] || {};
         db.prepare(
           `UPDATE whatsapp_deliveries
-           SET status = ?, error_message = ?, updated_at = datetime('now')
+           SET status = ?, error_message = ?, provider_error_code = ?, provider_error_subcode = ?,
+               accepted_at = CASE WHEN ? IN ('sent','delivered','read') THEN COALESCE(accepted_at, datetime('now')) ELSE accepted_at END,
+               delivered_at = CASE WHEN ? IN ('delivered','read') THEN COALESCE(delivered_at, datetime('now')) ELSE delivered_at END,
+               read_at = CASE WHEN ? = 'read' THEN COALESCE(read_at, datetime('now')) ELSE read_at END,
+               failed_at = CASE WHEN ? = 'failed' THEN datetime('now') ELSE failed_at END,
+               updated_at = datetime('now')
            WHERE provider_message_id = ?`
         ).run(
           mappedStatus,
           mappedStatus === 'failed'
-            ? String(status.errors?.[0]?.title || status.errors?.[0]?.message || 'فشل الإرسال').slice(0, 500)
+            ? String(providerError.title || providerError.message || providerError.error_data?.details || 'فشل الإرسال').slice(0, 500)
             : '',
+          mappedStatus === 'failed' && providerError.code ? String(providerError.code) : '',
+          mappedStatus === 'failed' && providerError.error_subcode ? String(providerError.error_subcode) : '',
+          mappedStatus, mappedStatus, mappedStatus, mappedStatus,
           providerId
         );
       });
@@ -2583,10 +2862,8 @@ router.put('/notification-preferences', requireAuth, (req, res) => {
     String(quiet_to || '07:00'),
     mobile_enabled === false ? 0 : 1
   );
-  if (phone !== undefined) {
-    const cleanPhone = normalizeWhatsAppPhone(phone);
-    if (phone && !cleanPhone) return res.status(400).json({ error: 'رقم واتساب غير صحيح' });
-    db.prepare(`UPDATE users SET phone = ? WHERE id = ?`).run(cleanPhone, req.user.id);
+  if (phone !== undefined && normalizeWhatsAppPhone(phone) !== normalizeWhatsAppPhone(req.user.phone)) {
+    return res.status(400).json({ error: 'لتغيير رقم واتساب استخدم إعدادات الحساب وأكمل التحقق من الرقم الجديد' });
   }
   if (whatsapp_enabled !== undefined || consent_status !== undefined) {
     const consent = ['unknown', 'granted', 'denied'].includes(consent_status) ? consent_status : 'unknown';
