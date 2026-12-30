@@ -11,6 +11,9 @@ function normalizeWhatsAppPhone(value) {
   if (digits.startsWith('00')) digits = digits.slice(2);
   const defaultCountryCode = String(process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '967').replace(/\D/g, '');
   // Yemeni numbers are commonly saved locally as 7XXXXXXXX; Meta requires E.164 without '+'.
+  if (defaultCountryCode && digits.startsWith(`${defaultCountryCode}0`)) {
+    digits = `${defaultCountryCode}${digits.slice(defaultCountryCode.length + 1)}`;
+  }
   if (defaultCountryCode && digits.length === 9 && digits.startsWith('7')) {
     digits = `${defaultCountryCode}${digits}`;
   } else if (defaultCountryCode && digits.length === 10 && digits.startsWith('07')) {
@@ -71,6 +74,24 @@ function sqliteDateTime(date) {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+function notificationTimeZone() {
+  return process.env.WHATSAPP_TIME_ZONE || process.env.TZ || 'Asia/Aden';
+}
+
+// Convert an instant to a pseudo-Date carrying the configured local wall-clock
+// fields. Railway runs in UTC; notification windows are Yemeni local times.
+function zonedWallClock(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: notificationTimeZone(),
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(date).reduce((acc, part) => ({ ...acc, [part.type]: part.value }), {});
+  return new Date(
+    Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+    Number(parts.hour), Number(parts.minute), Number(parts.second)
+  );
+}
+
 function atTime(date, time) {
   const [hours, minutes] = String(time || '20:00').split(':').map(Number);
   const result = new Date(date);
@@ -79,7 +100,8 @@ function atTime(date, time) {
 }
 
 // Returns null when sending is allowed now, otherwise the next allowed Date.
-function nextAllowedSendAt(settings, userId, now = new Date(), forceDaily = false) {
+function nextAllowedSendAt(settings, userId, instant = new Date(), forceDaily = false) {
+  const now = zonedWallClock(instant);
   if (forceDaily || settings.delivery_mode === 'daily') {
     let target = atTime(now, settings.daily_time);
     if (target <= now) target.setDate(target.getDate() + 1);
@@ -209,7 +231,7 @@ function queueWhatsAppDelivery(options = {}) {
     scheduledFor = nextAllowedSendAt(settings, options.userId, now, options.forceDaily);
   }
   if (!skipReason && settings.aggregation_minutes > 0 && options.aggregate && !scheduledFor) {
-    scheduledFor = new Date(now.getTime() + settings.aggregation_minutes * 60 * 1000);
+    scheduledFor = new Date(zonedWallClock(now).getTime() + settings.aggregation_minutes * 60 * 1000);
   }
 
   const delivery = insertDelivery({
@@ -219,7 +241,7 @@ function queueWhatsAppDelivery(options = {}) {
     role: recipient.role,
     category,
     idempotencyKey,
-    status: skipReason ? 'skipped' : scheduledFor && scheduledFor > now ? 'scheduled' : 'queued',
+    status: skipReason ? 'skipped' : scheduledFor && scheduledFor > zonedWallClock(now) ? 'scheduled' : 'queued',
     errorMessage: skipReason,
     scheduledFor: scheduledFor ? sqliteDateTime(scheduledFor) : null,
   });
@@ -544,7 +566,7 @@ async function processDueDeliveries(now = new Date()) {
      WHERE status IN ('queued','scheduled')
        AND (scheduled_for IS NULL OR scheduled_for <= ?)
      ORDER BY COALESCE(scheduled_for, created_at), id`
-  ).all(sqliteDateTime(now));
+  ).all(sqliteDateTime(zonedWallClock(now)));
   const ready = mergeScheduledDeliveries(rows);
   for (const delivery of ready) {
     // Sequential sending keeps ordering and avoids bursts against the Cloud API.
@@ -665,4 +687,6 @@ module.exports = {
   startNotificationScheduler,
   runDailyReminders,
   nextAllowedSendAt,
+  zonedWallClock,
+  notificationTimeZone,
 };
