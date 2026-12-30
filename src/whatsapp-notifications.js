@@ -244,6 +244,56 @@ function templateForCategory(category) {
   return process.env[key] || process.env.WHATSAPP_TEMPLATE_NAME || '';
 }
 
+function whatsappProvider() {
+  const configured = String(process.env.WHATSAPP_PROVIDER || '').trim().toLowerCase();
+  if (['unlimited', 'unlimited-messaging', 'free'].includes(configured)) return 'unlimited';
+  if (configured === 'meta') return 'meta';
+  return process.env.UM_API_KEY ? 'unlimited' : 'meta';
+}
+
+function whatsappApiConfigured() {
+  return whatsappProvider() === 'unlimited'
+    ? Boolean(process.env.UM_API_KEY)
+    : Boolean(process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN);
+}
+
+async function sendViaUnlimitedMessaging({ recipient, text }) {
+  const apiKey = process.env.UM_API_KEY || '';
+  if (!apiKey) throw new Error('لم يتم إعداد مفتاح Unlimited Messaging المجاني');
+  const baseUrl = String(process.env.UM_API_BASE_URL || 'https://api.unlimitedmessaging.app').replace(/\/$/, '');
+  const payload = {
+    recipient: `+${normalizeWhatsAppPhone(recipient)}`,
+    // Free-plan WhatsApp text is limited to 1,600 characters including its footer.
+    text: String(text || '').slice(0, 1500),
+    priority: 'transactional',
+  };
+  if (process.env.UM_ACCOUNT_ID) payload.accountId = process.env.UM_ACCOUNT_ID;
+  const response = await fetch(`${baseUrl}/message`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      'content-type': 'application/json',
+      'x-um-agent': 'halaqa-quran-app',
+      'x-um-language': 'javascript',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const message = data.message || data.error?.message || data.error || `خطأ Unlimited Messaging (${response.status})`;
+    const error = new Error(String(message));
+    error.providerCode = String(data.code || response.status);
+    throw error;
+  }
+  const message = Array.isArray(data.messages) ? data.messages[0] : null;
+  if (message?.status === 'FAILED' || data.status === 'FAILED') {
+    const error = new Error(String(message?.error || data.error || 'فشل إرسال الرسالة عبر Unlimited Messaging'));
+    error.providerCode = 'FAILED';
+    throw error;
+  }
+  return { providerMessageId: message?.id || data.id || data.dispatchId || '' };
+}
+
 async function sendWhatsAppMessage(deliveryId) {
   const delivery = db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
   if (!delivery || ['sent', 'delivered', 'read', 'skipped'].includes(delivery.status)) return delivery;
@@ -256,6 +306,27 @@ async function sendWhatsAppMessage(deliveryId) {
            attempt_count = attempt_count + 1, updated_at = datetime('now')
        WHERE id = ?`
     ).run(`dry-run-${delivery.id}`, deliveryId);
+    return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
+  }
+
+  if (whatsappProvider() === 'unlimited') {
+    try {
+      const text = [
+        delivery.title,
+        delivery.body,
+        delivery.document_url ? `رابط التقرير: ${delivery.document_url}` : '',
+      ].filter(Boolean).join('\n');
+      const result = await sendViaUnlimitedMessaging({ recipient: delivery.recipient_phone, text });
+      db.prepare(
+        `UPDATE whatsapp_deliveries
+         SET status = 'sent', provider_message_id = ?, error_message = '', provider_error_code = '', provider_error_subcode = '',
+             accepted_at = datetime('now'), last_attempt_at = datetime('now'),
+             attempt_count = attempt_count + 1, updated_at = datetime('now')
+         WHERE id = ?`
+      ).run(result.providerMessageId, deliveryId);
+    } catch (error) {
+      markDeliveryFailed(delivery, String(error.message || 'تعذر إرسال الرسالة').slice(0, 500), error.providerCode, error.providerSubcode);
+    }
     return db.prepare(`SELECT * FROM whatsapp_deliveries WHERE id = ?`).get(deliveryId);
   }
 
@@ -348,6 +419,12 @@ async function sendWhatsAppVerificationCode(phone, code) {
   const recipient = normalizeWhatsAppPhone(phone);
   if (!recipient) throw new Error('رقم واتساب غير صحيح');
   if (process.env.WHATSAPP_DRY_RUN === '1') return { dryRun: true };
+  if (whatsappProvider() === 'unlimited') {
+    return sendViaUnlimitedMessaging({
+      recipient,
+      text: `رمز التحقق لتحديث رقم واتساب في منصة سجل متابعة الحلقة النموذجية هو: ${code}\nينتهي خلال 10 دقائق. لا تشارك الرمز مع أي شخص.`,
+    });
+  }
   const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID || '';
   const accessToken = process.env.WHATSAPP_ACCESS_TOKEN || '';
   if (!phoneNumberId || !accessToken) throw new Error('لم يتم إعداد WhatsApp Business API لإرسال رمز التحقق');
@@ -672,4 +749,6 @@ module.exports = {
   nextAllowedSendAt,
   zonedWallClock,
   notificationTimeZone,
+  whatsappProvider,
+  whatsappApiConfigured,
 };

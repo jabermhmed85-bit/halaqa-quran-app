@@ -15,6 +15,8 @@ const {
   sendWhatsAppVerificationCode,
   startNotificationScheduler,
   notificationTimeZone,
+  whatsappProvider,
+  whatsappApiConfigured,
 } = require('./whatsapp-notifications');
 
 startNotificationScheduler();
@@ -2594,9 +2596,7 @@ router.get('/center-whatsapp', requireAuth, (req, res) => {
     .get();
   res.json({
     phone: setting?.phone || '',
-    api_configured: Boolean(
-      process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN
-    ),
+    api_configured: whatsappApiConfigured(),
   });
 });
 
@@ -2614,7 +2614,7 @@ router.put('/center-whatsapp', requireAuth, requireRole('teacher'), (req, res) =
        updated_at = datetime('now')`
   ).run(
     phone,
-    process.env.WHATSAPP_PHONE_NUMBER_ID && process.env.WHATSAPP_ACCESS_TOKEN ? 1 : 0
+    whatsappApiConfigured() ? 1 : 0
   );
   res.json({ ok: true, phone });
 });
@@ -2642,7 +2642,9 @@ router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, 
     server_ok: true,
     database_ok: databaseOk,
     dry_run: process.env.WHATSAPP_DRY_RUN === '1',
-    api_configured: Boolean(phoneNumberId && process.env.WHATSAPP_ACCESS_TOKEN),
+    api_configured: whatsappApiConfigured(),
+    provider: whatsappProvider(),
+    free_provider_configured: Boolean(process.env.UM_API_KEY),
     phone_number_id_configured: Boolean(phoneNumberId),
     phone_number_id_suffix: phoneNumberId ? phoneNumberId.slice(-4) : '',
     access_token_configured: Boolean(process.env.WHATSAPP_ACCESS_TOKEN),
@@ -2663,7 +2665,7 @@ router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, 
     },
     delivery_counts: counts,
     last_failure: lastFailure,
-    production_note: 'إذا كان الرقم المرسل منه رقم اختبار من Meta فلن تصل الرسائل إلا إلى أرقام اختبار مسجلة. للإنتاج يلزم رقم واتساب أعمال حقيقي وقوالب معتمدة للرسائل التي تبدأها المنصة خارج نافذة 24 ساعة.',
+    production_note: whatsappProvider() === 'unlimited' ? 'المزود المجاني Unlimited Messaging يربط رقم واتساب كجهاز مرتبط، ويضيف سطرًا صغيرًا أسفل الرسائل النصية، وهو غير رسمي وقد يعرض الرقم للحظر عند الإساءة.' : 'إذا كان الرقم المرسل منه رقم اختبار من Meta فلن تصل الرسائل إلا إلى أرقام اختبار مسجلة. للإنتاج يلزم رقم واتساب أعمال حقيقي وقوالب معتمدة للرسائل التي تبدأها المنصة خارج نافذة 24 ساعة.',
   });
 });
 
