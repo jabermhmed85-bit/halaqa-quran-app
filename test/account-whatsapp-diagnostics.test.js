@@ -196,6 +196,14 @@ test('account settings enforce ownership, verified phone, and secure password ch
   assert.ok(deliveries.some((d) => d.recipient_role === 'student' && d.recipient_phone === '967700000003' && d.status === 'sent'));
   assert.ok(deliveries.some((d) => ['teacher', 'admin'].includes(d.recipient_role) && d.recipient_phone === '967700000001' && d.status === 'sent'));
 
+  const broadcast = { audience: 'general', title: 'رسالة للجميع', body: 'اختبار إرسال جماعي', category: 'general', idempotency_key: 'broadcast-test-1' };
+  const firstBroadcast = await request('POST', '/notifications/send', broadcast, teacher.data.token);
+  const duplicateBroadcast = await request('POST', '/notifications/send', broadcast, teacher.data.token);
+  assert.equal(firstBroadcast.data.queued, 3);
+  assert.equal(duplicateBroadcast.data.queued, 0);
+  deliveries = (await request('GET', '/whatsapp-deliveries', undefined, teacher.data.token)).data.deliveries;
+  assert.equal(deliveries.filter((d) => d.title === 'رسالة للجميع').length, 3);
+
   const diagnostics = await request('GET', '/whatsapp-diagnostics', undefined, teacher.data.token);
   assert.equal(diagnostics.status, 200);
   assert.equal(diagnostics.data.api_configured, true);

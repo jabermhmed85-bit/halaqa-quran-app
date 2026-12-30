@@ -135,11 +135,7 @@ function nextAllowedSendAt(settings, userId, instant = new Date(), forceDaily = 
   return candidate;
 }
 
-function isCategoryEnabled(userId, category) {
-  const pref = db.prepare(`SELECT enabled_categories FROM notification_preferences WHERE user_id = ?`).get(userId);
-  if (!pref) return true;
-  return parseCategories(pref.enabled_categories).includes(category);
-}
+function isCategoryEnabled() { return true; }
 
 function roleAllowsWhatsApp(settings, role, category) {
   if (!settings.enabled) return 'إشعارات واتساب موقوفة من الإعدادات';
@@ -213,26 +209,17 @@ function queueWhatsAppDelivery(options = {}) {
     if (existing) return { delivery: existing, duplicate: true };
   }
 
-  let skipReason = roleAllowsWhatsApp(settings, recipient.role, category);
+  // Direct-by-default: no role/category/time-window settings can delay or
+  // suppress a notification. Only a recipient's own opt-out or a missing
+  // phone number stops delivery.
+  let skipReason = '';
   const pref = recipientPreference(options.userId);
-  if (!skipReason && pref && !pref.whatsapp_enabled) skipReason = 'المستلم أوقف إشعارات واتساب';
+  if (pref && !pref.whatsapp_enabled) skipReason = 'المستلم أوقف إشعارات واتساب';
   if (!skipReason && pref?.consent_status === 'denied') skipReason = 'المستلم لم يوافق على إشعارات واتساب';
-  if (!skipReason && settings.require_consent && options.userId && pref?.consent_status !== 'granted') {
-    skipReason = 'بانتظار موافقة المستلم على إشعارات واتساب';
-  }
-  if (!skipReason && pref?.enabled_categories && !parseCategories(pref.enabled_categories).includes(category)) {
-    skipReason = 'المستلم أوقف هذه الفئة من الإشعارات';
-  }
   if (!skipReason && !recipient.phone) skipReason = 'لا يوجد رقم واتساب مسجل للمستلم';
 
   const now = options.now ? new Date(options.now) : new Date();
-  let scheduledFor = options.scheduledFor ? new Date(options.scheduledFor) : null;
-  if (!skipReason && !scheduledFor) {
-    scheduledFor = nextAllowedSendAt(settings, options.userId, now, options.forceDaily);
-  }
-  if (!skipReason && settings.aggregation_minutes > 0 && options.aggregate && !scheduledFor) {
-    scheduledFor = new Date(zonedWallClock(now).getTime() + settings.aggregation_minutes * 60 * 1000);
-  }
+  const scheduledFor = options.scheduledFor ? new Date(options.scheduledFor) : null;
 
   const delivery = insertDelivery({
     ...options,
@@ -432,10 +419,7 @@ function createNotification(userId, title, body, category = 'general', options =
   const user = db.prepare(`SELECT role FROM users WHERE id = ?`).get(userId);
   const role = options.role || user?.role || '';
   const now = options.now ? new Date(options.now) : new Date();
-  let sendAt = options.sendAt ? new Date(options.sendAt) : null;
-  if (!sendAt && !options.immediateInApp) {
-    sendAt = nextAllowedSendAt(settings, userId, now, options.forceDaily);
-  }
+  const sendAt = options.sendAt ? new Date(options.sendAt) : null;
 
   const notification = db.prepare(
     `INSERT INTO notifications (user_id, title, body, category, send_at, source_type, source_id)
@@ -479,7 +463,6 @@ function createNotification(userId, title, body, category = 'general', options =
 
 function notifyAdministration(title, body, options = {}) {
   const settings = getNotificationSettings();
-  if (!settings.admin_enabled && !options.force) return [];
   const teachers = db.prepare(`SELECT id, name, phone FROM users WHERE role = 'teacher'`).all()
     .filter((teacher) => teacher.id !== options.excludeUserId);
   const ids = [];

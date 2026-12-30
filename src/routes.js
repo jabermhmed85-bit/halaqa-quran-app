@@ -2653,16 +2653,13 @@ router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, 
     default_country_code: process.env.WHATSAPP_DEFAULT_COUNTRY_CODE || '967',
     templates_configured: templates,
     settings: {
-      enabled: Boolean(settings.enabled),
-      parent_enabled: Boolean(settings.parent_enabled),
-      student_enabled: Boolean(settings.student_enabled),
-      teacher_enabled: Boolean(settings.teacher_enabled),
-      admin_enabled: Boolean(settings.admin_enabled),
-      delivery_mode: settings.delivery_mode,
-      send_from: settings.send_from,
-      send_to: settings.send_to,
-      aggregation_minutes: settings.aggregation_minutes,
-      require_consent: Boolean(settings.require_consent),
+      enabled: true,
+      parent_enabled: true,
+      student_enabled: true,
+      teacher_enabled: true,
+      admin_enabled: true,
+      delivery_mode: 'instant',
+      direct: true,
     },
     delivery_counts: counts,
     last_failure: lastFailure,
@@ -2884,7 +2881,7 @@ router.put('/notification-preferences', requireAuth, (req, res) => {
 });
 
 router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, res) => {
-  const { audience, student_id, circle_id, title, body, category, send_at, document_url } = req.body || {};
+  const { audience, student_id, circle_id, title, body, category, send_at, document_url, idempotency_key } = req.body || {};
   if (!title || !body) {
     return res.status(400).json({ error: 'يرجى كتابة عنوان الإشعار ونصه' });
   }
@@ -2931,8 +2928,12 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
     return res.status(400).json({ error: 'يرجى تحديد مستلمي الإشعار بشكل صحيح' });
   }
 
+  const broadcastKey = String(idempotency_key || '').trim().slice(0, 120)
+    || `auto:${req.user.id}:${audience}:${student_id || circle_id || 'all'}:${sendAt || ''}:${String(title).trim()}:${String(body).trim()}`;
+  let queued = 0;
+  let skipped = 0;
   targets.forEach((userId) => {
-    createNotification(
+    const notificationId = createNotification(
       userId,
       String(title).trim(),
       String(body).trim(),
@@ -2943,14 +2944,43 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
         eventType: 'admin_announcement',
         documentUrl: document_url || '',
         studentId: student_id ? Number(student_id) : undefined,
-        dedupeKey: sendAt
-          ? `admin:${req.user.id}:${sendAt}:${audience}:${student_id || circle_id || 'all'}:${String(title)}`
-          : `admin:${Date.now()}:${userId}:${String(title)}`,
+        dedupeKey: `broadcast:${broadcastKey}`,
       }
     );
+    if (notificationId) queued += 1; else skipped += 1;
   });
 
-  res.status(201).json({ ok: true, recipients: targets.size, scheduled: Boolean(sendAt) });
+  // Parents who have no platform account still receive the broadcast on the
+  // guardian WhatsApp number recorded with their student, de-duplicated by phone.
+  if (['general', 'parent', 'parents', 'circle_parents'].includes(audience)) {
+    const guardianRows = audience === 'circle_parents'
+      ? db.prepare(`SELECT id, guardian_name, guardian_phone FROM students WHERE circle_id = ? AND parent_id IS NULL AND guardian_phone <> ''`).all(Number(circle_id))
+      : db.prepare(`SELECT id, guardian_name, guardian_phone FROM students WHERE parent_id IS NULL AND guardian_phone <> ''`).all();
+    const seenPhones = new Set(
+      [...targets].map((id) => normalizeWhatsAppPhone(db.prepare(`SELECT phone FROM users WHERE id = ?`).get(id)?.phone)).filter(Boolean)
+    );
+    guardianRows.forEach((guardian) => {
+      const phone = normalizeWhatsAppPhone(guardian.guardian_phone);
+      if (!phone || seenPhones.has(phone)) { skipped += 1; return; }
+      seenPhones.add(phone);
+      const result = queueWhatsAppDelivery({
+        phone,
+        recipientName: guardian.guardian_name || 'ولي أمر',
+        role: 'parent',
+        studentId: guardian.id,
+        title: String(title).trim(),
+        body: String(body).trim(),
+        category: validCategory,
+        eventType: 'admin_announcement',
+        documentUrl: document_url || '',
+        scheduledFor: sendAt,
+        idempotencyKey: `wa:broadcast:${broadcastKey}:guardian:${phone}`,
+      });
+      if (result.duplicate || result.skipped) skipped += 1; else queued += 1;
+    });
+  }
+
+  res.status(201).json({ ok: true, recipients: queued + skipped, queued, skipped, scheduled: Boolean(sendAt) });
 });
 
 router.post('/notifications/read-all', requireAuth, (req, res) => {

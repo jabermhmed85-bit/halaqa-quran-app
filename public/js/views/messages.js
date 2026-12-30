@@ -29,7 +29,6 @@ export async function renderMessagesView(container, ctx) {
   let apiConfigured = false;
   let deliveries = [];
   let deliveryStats = [];
-  let settings = null;
   let recipients = { users: [], guardians: [] };
   let diagnostics = null;
 
@@ -42,7 +41,6 @@ export async function renderMessagesView(container, ctx) {
       const deliveryResult = await api.get('/whatsapp-deliveries');
       deliveries = deliveryResult.deliveries || deliveryResult;
       deliveryStats = deliveryResult.stats || [];
-      settings = await api.get('/notification-settings');
       recipients = await api.get('/whatsapp-recipients');
       diagnostics = await api.get('/whatsapp-diagnostics');
     }
@@ -51,20 +49,23 @@ export async function renderMessagesView(container, ctx) {
   function renderAnnouncement() {
     return `${user.role === 'teacher' ? `
         <div class="card" style="margin-bottom: 16px;">
-          <div class="card-header"><div>إرسال إعلان عام</div></div>
+          <div class="card-header"><div>إرسال رسالة واتساب جماعية</div></div>
           <form id="admin-announcement-form" class="form-grid">
             <label><span class="form-label">العنوان</span><input class="form-control" name="title" required maxlength="120"></label>
             <label><span class="form-label">النص</span><textarea class="form-control" name="body" rows="3" required maxlength="1000"></textarea></label>
             <label><span class="form-label">الفئة</span>
               <select class="form-control" name="audience">
-                <option value="general">جميع المستخدمين</option>
-                <option value="parent">جميع أولياء الأمور</option>
+                <option value="general">الجميع</option>
+                <option value="parents">أولياء الأمور</option>
+                <option value="students">الطلاب</option>
+                <option value="teachers">المعلمون / الإدارة</option>
                 <option value="circle_parents">أولياء أمر حلقة</option>
+                <option value="circle_students">طلاب حلقة</option>
               </select>
             </label>
             <label id="announcement-circle-field" style="display:none"><span class="form-label">الحلقة</span><select class="form-control" name="circle_id" id="announcement-circle"></select></label>
             <label><span class="form-label">وقت الجدولة (اختياري)</span><input class="form-control" name="send_at" type="datetime-local"></label>
-            <div><button class="btn btn-primary" type="submit">إرسال الإعلان</button></div>
+            <div><button class="btn btn-primary" type="submit">إرسال عبر واتساب</button></div>
           </form>
         </div>
       ` : ''}`;
@@ -119,7 +120,7 @@ export async function renderMessagesView(container, ctx) {
           ${diagnostics.dry_run ? '، ووضع التجربة الجافة مفعّل فلن تصل رسائل حقيقية' : ''}.
           نوع الرقم المرسل: ${diagnostics.sender_type === 'test' ? 'تجريبي من Meta؛ لا يصل إلا لأرقام اختبار مسجلة' : diagnostics.sender_type === 'production' ? 'إنتاجي' : 'غير مؤكد في متغيرات Railway'}.
           توقيت الإرسال: ${escapeHtml(diagnostics.time_zone || 'Asia/Aden')}.
-          إشعارات الطالب: ${diagnostics.settings.student_enabled ? 'مفعّلة' : 'موقوفة من الإعدادات'}.
+          الإشعارات مباشرة عند الحفظ للطالب وولي الأمر والمعلم والإدارة.
           القوالب المعتمدة: ${Object.values(diagnostics.templates_configured || {}).some(Boolean) ? 'مضبوطة لبعض الفئات' : 'غير مضبوطة؛ الرسائل النصية خارج نافذة 24 ساعة قد تُرفض'}.
           <br>${escapeHtml(diagnostics.production_note || '')}
         </div>` : ''}
@@ -150,53 +151,13 @@ export async function renderMessagesView(container, ctx) {
   }
 
   function renderSettings() {
-    if (user.role !== 'teacher' || !settings) return '';
-    const categories = [
-      ['attendance','الحضور'],['followup','المتابعة'],['recitation','الحفظ'],['review','المراجعة'],
-      ['exam','الاختبارات'],['plan','الخطط'],['activity','الأنشطة'],['report','التقارير'],
-      ['certificate','الشهادات'],['admin','الإدارة'],['general','عام'],
-    ];
-    const roleCategories = (role, label) => `
-      <fieldset style="border:1px solid var(--border);border-radius:12px;padding:12px;">
-        <legend>${label}</legend>
-        <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          ${categories.map(([value, text]) => `
-            <label><input type="checkbox" name="${role}_categories" value="${value}" ${String(settings[`${role}_categories`] || '').split(',').includes(value) ? 'checked' : ''}> ${text}</label>
-          `).join('')}
-        </div>
-      </fieldset>`;
+    if (user.role !== 'teacher') return '';
     const roleLabels = { teacher: 'معلم', parent: 'ولي أمر', student: 'طالب' };
     return `
       ${renderAnnouncement()}
       <div class="card">
-        <div class="card-header"><div>إعدادات إشعارات واتساب</div></div>
-        <form id="notification-settings-form" class="form-grid">
-          <label><input type="checkbox" name="enabled" ${settings.enabled ? 'checked' : ''}> تشغيل إشعارات واتساب</label>
-          <label><input type="checkbox" name="parent_enabled" ${settings.parent_enabled ? 'checked' : ''}> إشعارات ولي الأمر</label>
-          <label><input type="checkbox" name="student_enabled" ${settings.student_enabled ? 'checked' : ''}> إشعارات الطالب</label>
-          <label><input type="checkbox" name="teacher_enabled" ${settings.teacher_enabled ? 'checked' : ''}> إشعارات المعلم</label>
-          <label><input type="checkbox" name="admin_enabled" ${settings.admin_enabled ? 'checked' : ''}> إشعارات الإدارة</label>
-          <label><input type="checkbox" name="require_consent" ${settings.require_consent ? 'checked' : ''}> اشتراط موافقة صريحة من المستلم</label>
-          <label><span class="form-label">طريقة الإرسال</span>
-            <select class="form-control" name="delivery_mode">
-              <option value="instant" ${settings.delivery_mode === 'instant' ? 'selected' : ''}>فوري</option>
-              <option value="daily" ${settings.delivery_mode === 'daily' ? 'selected' : ''}>ملخص يومي</option>
-            </select>
-          </label>
-          <label><span class="form-label">بدء وقت الإرسال</span><input class="form-control" type="time" name="send_from" value="${escapeHtml(settings.send_from)}"></label>
-          <label><span class="form-label">نهاية وقت الإرسال</span><input class="form-control" type="time" name="send_to" value="${escapeHtml(settings.send_to)}"></label>
-          <label><span class="form-label">وقت الملخص اليومي</span><input class="form-control" type="time" name="daily_time" value="${escapeHtml(settings.daily_time)}"></label>
-          <label><span class="form-label">تجميع الرسائل خلال (دقيقة)</span><input class="form-control" type="number" min="0" max="120" name="aggregation_minutes" value="${settings.aggregation_minutes}"></label>
-          <label><span class="form-label">تنبيه الإدارة عند غياب متكرر</span><input class="form-control" type="number" min="2" max="30" name="repeated_absence_threshold" value="${settings.repeated_absence_threshold}"></label>
-          ${roleCategories('parent', 'فئات ولي الأمر')}
-          ${roleCategories('student', 'فئات الطالب')}
-          ${roleCategories('teacher', 'فئات المعلم')}
-          ${roleCategories('admin', 'فئات الإدارة')}
-          <div><button class="btn btn-primary" type="submit">حفظ إعدادات واتساب</button></div>
-        </form>
-      </div>
-      <div class="card" style="margin-top:16px;">
-        <div class="card-header"><div>أرقام واتساب المستلمين وموافقتهم</div></div>
+        <div class="card-header"><div>أرقام واتساب</div></div>
+        <p class="section-desc">الإشعارات تُرسل مباشرة عبر واتساب عند الحفظ لكل الأدوار، دون إعدادات إضافية.</p>
         <div style="overflow-x:auto"><table class="table">
           <thead><tr><th>الاسم</th><th>الدور</th><th>رقم واتساب</th><th>مفعّل</th><th>الموافقة</th><th>حفظ</th></tr></thead>
           <tbody>${recipients.users.map((item) => `
@@ -237,7 +198,7 @@ export async function renderMessagesView(container, ctx) {
       </div>
       <div class="view-tabs">
         <button type="button" class="view-tab ${activeTab === 'service' ? 'active' : ''}" data-tab="service">خدمة العملاء</button>
-        ${user.role === 'teacher' ? `<button type="button" class="view-tab ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">إعدادات واتساب</button>` : ''}
+        ${user.role === 'teacher' ? `<button type="button" class="view-tab ${activeTab === 'settings' ? 'active' : ''}" data-tab="settings">أرقام واتساب</button>` : ''}
         ${user.role === 'teacher' ? `<button type="button" class="view-tab ${activeTab === 'deliveries' ? 'active' : ''}" data-tab="deliveries">السجل التقني</button>` : ''}
       </div>
       ${activeTab === 'service' ? renderService() : activeTab === 'settings' ? renderSettings() : renderDeliveries()}
@@ -269,40 +230,23 @@ export async function renderMessagesView(container, ctx) {
       const form = new FormData(event.currentTarget);
       const audience = form.get('audience');
       try {
-        await api.post('/notifications/send', {
+        const result = await api.post('/notifications/send', {
           audience,
-          circle_id: audience === 'circle_parents' ? form.get('circle_id') : undefined,
+          circle_id: ['circle_parents','circle_students'].includes(audience) ? form.get('circle_id') : undefined,
           title: form.get('title'),
           body: form.get('body'),
           category: 'admin',
           send_at: form.get('send_at') || undefined,
+          idempotency_key: crypto.randomUUID(),
         });
         await loadAll();
         render();
-        showToast('تم إرسال الإعلان بنجاح');
+        showToast(`تمت إضافة الرسالة إلى واتساب: ${result.queued || 0} مستلم، وتخطي ${result.skipped || 0}`);
       } catch (error) {
         showToast(error.message, 'error');
       }
     });
 
-    container.querySelector('#notification-settings-form')?.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const form = new FormData(event.currentTarget);
-      const payload = {};
-      ['enabled','parent_enabled','student_enabled','teacher_enabled','admin_enabled','require_consent']
-        .forEach((name) => { payload[name] = form.has(name); });
-      ['delivery_mode','send_from','send_to','daily_time'].forEach((name) => { payload[name] = form.get(name); });
-      payload.aggregation_minutes = Number(form.get('aggregation_minutes') || 0);
-      payload.repeated_absence_threshold = Number(form.get('repeated_absence_threshold') || 3);
-      ['parent','student','teacher','admin'].forEach((role) => {
-        payload[`${role}_categories`] = form.getAll(`${role}_categories`);
-      });
-      try {
-        settings = await api.put('/notification-settings', payload);
-        showToast('تم حفظ إعدادات الإشعارات');
-        render();
-      } catch (error) { showToast(error.message, 'error'); }
-    });
     container.querySelectorAll('[data-save-recipient]').forEach((button) => {
       button.addEventListener('click', async () => {
         const row = button.closest('[data-recipient-row]');
@@ -361,8 +305,8 @@ export async function renderMessagesView(container, ctx) {
     audienceSelect?.addEventListener('change', async (event) => {
       const circleField = container.querySelector('#announcement-circle-field');
       if (!circleField) return;
-      circleField.style.display = event.target.value === 'circle_parents' ? 'block' : 'none';
-      if (event.target.value === 'circle_parents') {
+      circleField.style.display = ['circle_parents','circle_students'].includes(event.target.value) ? 'block' : 'none';
+      if (['circle_parents','circle_students'].includes(event.target.value)) {
         const circles = await api.get('/circles');
         const select = container.querySelector('#announcement-circle');
         if (select) select.innerHTML = circles.map((circle) => `<option value="${circle.id}">${escapeHtml(circle.name)}</option>`).join('');
