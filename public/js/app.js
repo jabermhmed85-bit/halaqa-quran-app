@@ -11,6 +11,7 @@ import { renderRecitationView } from './views/recitation.js';
 import { renderPlanningView, renderExecutedView } from './views/planning.js';
 import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
+import { renderStatisticsView } from './views/statistics.js';
 import { renderMonthlyView } from './views/monthly.js';
 import { renderMessagesView } from './views/messages.js';
 import { renderAccountView } from './views/account.js';
@@ -32,6 +33,7 @@ const NAV_ITEMS = [
   { id: 'planning', label: 'التخطيط', icon: 'target', section: 'الدروس والمتابعة' },
   { id: 'executed', label: 'المنفذ', icon: 'checkSquare', section: 'الدروس والمتابعة', role: 'teacher' },
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'الدروس والمتابعة' },
+  { id: 'statistics', label: 'الإحصائيات', icon: 'barChart', section: 'المتابعة والتواصل' },
   { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'المتابعة والتواصل' },
   { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'المتابعة والتواصل', role: 'teacher' },
   { id: 'messages', label: 'واتساب والتواصل', icon: 'phone', section: 'المتابعة والتواصل' },
@@ -132,7 +134,7 @@ function renderShell() {
           { id: 'daily', label: 'المتابعة', icon: 'checkSquare' },
           { id: 'centers', label: 'المراكز', icon: 'layers' },
           { id: 'planning', label: 'التخطيط', icon: 'target' },
-          { id: 'reports', label: 'التقارير', icon: 'barChart' },
+          { id: 'statistics', label: 'الإحصائيات', icon: 'barChart' },
         ]
           .map(
             (b) => `
@@ -289,6 +291,9 @@ async function navigate(route, extra = {}) {
         break;
       case 'exams':
         await renderExamsView(viewRoot, ctx);
+        break;
+      case 'statistics':
+        await renderStatisticsView(viewRoot, ctx);
         break;
       case 'reports':
         await renderReportsView(viewRoot, ctx);

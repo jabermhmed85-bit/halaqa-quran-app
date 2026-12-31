@@ -7,6 +7,7 @@ import { SURAHS } from '../surahs-data.js';
 const ATTENDANCE = [
   ['present', 'حاضر'], ['absent', 'غائب'], ['late', 'متأخر'], ['excused', 'مستأذن'],
 ];
+const ATTENDANCE_LABELS = Object.fromEntries(ATTENDANCE);
 const GRADES = [
   ['excellent', 'ممتاز'], ['very_good', 'جيد جداً'], ['good', 'جيد'], ['needs_review', 'يحتاج إعادة'],
 ];
@@ -17,42 +18,8 @@ function surahOptions(selectedId) {
   ).join('');
 }
 
-function partFields(student, prefix, title, doneLabel, notDoneLabel) {
-  const part = student.followup?.[prefix] || {};
-  const plan = student.active_plans?.find((item) =>
-    prefix === 'hifz' ? item.type === 'hifz' : item.type === 'revision');
-  const selectedSurah = SURAHS.find((surah) => surah.id === Number(part.surah_number)) ||
-    SURAHS.find((surah) => surah.name === student.current_surah) || SURAHS[77];
-  return `
-    <fieldset class="daily-part" data-part="${prefix}">
-      <legend>${title}</legend>
-      ${plan ? `<p class="daily-plan-target">المطلوب في التخطيط: <strong>${escapeHtml(plan.daily_target)}</strong> • ${escapeHtml(plan.surah_from)} ← ${escapeHtml(plan.surah_to)}</p>` : ''}
-      <div class="daily-toggle-group" role="group" aria-label="${title}">
-        <button type="button" class="daily-toggle ${part.status === 'done' ? 'active' : ''}" data-part-status="done">${doneLabel}</button>
-        <button type="button" class="daily-toggle ${part.status === 'not_done' ? 'active danger' : ''}" data-part-status="not_done">${notDoneLabel}</button>
-      </div>
-      <input type="hidden" name="${prefix}_status" value="${escapeHtml(part.status || '')}" />
-      <div class="daily-part-details form-grid">
-        <div class="form-group"><label class="form-label">المقدار</label>
-          <input class="form-control" name="${prefix}_amount" value="${escapeHtml(part.amount || '')}" placeholder="مثال: وجه واحد / خمس آيات" /></div>
-        <div class="form-group"><label class="form-label">السورة</label>
-          <select class="form-control" name="${prefix}_surah_number">${surahOptions(selectedSurah.id)}</select></div>
-        <div class="form-group"><label class="form-label">الجزء</label>
-          <input class="form-control" type="number" min="1" max="30" name="${prefix}_juz" value="${part.juz || selectedSurah.juz || ''}" /></div>
-        <div class="form-group"><label class="form-label">من آية</label>
-          <input class="form-control" type="number" min="1" name="${prefix}_ayah_from" value="${part.ayah_from || 1}" /></div>
-        <div class="form-group"><label class="form-label">إلى آية / الموضع</label>
-          <input class="form-control" type="number" min="1" name="${prefix}_ayah_to" value="${part.ayah_to || Math.min(10, selectedSurah.ayahs)}" /></div>
-        <div class="form-group"><label class="form-label">الموضع الذي وصل إليه</label>
-          <input class="form-control" name="${prefix}_position" value="${escapeHtml(part.position || '')}" placeholder="مثال: نهاية الوجه الثاني" /></div>
-        <div class="form-group"><label class="form-label">تقييم ${prefix === 'hifz' ? 'التسميع' : 'المراجعة'}</label>
-          <select class="form-control" name="${prefix}_grade">
-            ${GRADES.map(([value, label]) => `<option value="${value}" ${part.grade === value ? 'selected' : ''}>${label}</option>`).join('')}
-          </select></div>
-        <div class="form-group"><label class="form-label">الدرجة</label>
-          <input class="form-control" type="number" min="0" max="100" name="${prefix}_score" value="${part.score ?? 95}" /></div>
-      </div>
-    </fieldset>`;
+function clone(value) {
+  return value ? JSON.parse(JSON.stringify(value)) : null;
 }
 
 export async function renderDailyView(container, ctx) {
@@ -64,6 +31,9 @@ export async function renderDailyView(container, ctx) {
   let circleId = ctx.circle_id || '';
   let date = ctx.date || todayIso();
   let data = null;
+  let selectedId = null;
+  let stage = 'students'; // students | attendance | details | summary
+  const drafts = new Map();
 
   async function loadCircles() {
     circles = centerId ? await api.get(`/circles?center_id=${centerId}`) : [];
@@ -73,105 +43,322 @@ export async function renderDailyView(container, ctx) {
   }
 
   async function loadData() {
+    await loadCircles();
     const params = new URLSearchParams({ date });
     if (centerId) params.set('center_id', centerId);
     if (circleId) params.set('circle_id', circleId);
     data = await api.get(`/daily-followup?${params.toString()}`);
   }
 
-  function studentCard(student) {
-    const followup = student.followup || {};
-    return `
-      <article class="card daily-student-card" data-student-card="${student.id}">
-        <div class="daily-student-head">
-          <div class="daily-student-identity">
-            ${studentFullName(student.full_name, 'daily-student-name')}
-            <small>${escapeHtml(student.center_name || '')} • ${escapeHtml(student.circle_name || 'بدون حلقة')} • ${escapeHtml(student.level || '')}</small>
-          </div>
-          <div class="card-actions">
-            ${followup.id ? '<span class="badge badge-success">مسجلة</span>' : '<span class="badge badge-warning">غير مسجلة</span>'}
-            <button type="button" class="btn btn-ghost btn-sm" data-history="${student.id}">السجل السابق</button>
-          </div>
-        </div>
-        <div class="daily-attendance">
-          <strong>الحضور والانضباط</strong>
-          <div class="daily-toggle-group attendance-toggles">
-            ${ATTENDANCE.map(([value, label]) => `
-              <button type="button" class="daily-toggle ${followup.attendance_status === value ? 'active' : ''}"
-                data-attendance-status="${value}" ${isTeacher ? '' : 'disabled'}>${label}</button>`).join('')}
-          </div>
-          <input type="hidden" name="attendance_status" value="${escapeHtml(followup.attendance_status || '')}" />
-        </div>
-        <div class="daily-parts">
-          ${partFields(student, 'hifz', 'متابعة التسميع والحفظ الجديد', 'سمّع', 'لم يسمّع')}
-          ${partFields(student, 'revision', 'متابعة المراجعة', 'راجع', 'لم يراجع')}
-        </div>
-        <div class="form-grid daily-notes-grid">
-          <div class="form-group"><label class="form-label">سبب الغياب أو التأخر</label>
-            <input class="form-control" name="absence_reason" value="${escapeHtml(followup.absence_reason || '')}" ${isTeacher ? '' : 'readonly'} /></div>
-          <div class="form-group"><label class="form-label">ملاحظة الحضور</label>
-            <input class="form-control" name="attendance_note" value="${escapeHtml(followup.attendance_note || '')}" ${isTeacher ? '' : 'readonly'} /></div>
-          <div class="form-group full"><label class="form-label">ملاحظات المعلم</label>
-            <textarea class="form-control" name="notes" rows="2" ${isTeacher ? '' : 'readonly'}>${escapeHtml(followup.notes || '')}</textarea></div>
-        </div>
-        ${isTeacher ? `<div class="daily-card-actions">
-          <button type="button" class="btn btn-secondary btn-sm" data-save-one="${student.id}">${icons.check} حفظ هذا الطالب</button>
-        </div>` : ''}
-      </article>`;
+  function studentById(id) {
+    return data.students.find((student) => student.id === Number(id));
   }
 
-  function readCard(card) {
-    const value = (name) => card.querySelector(`[name="${name}"]`)?.value || '';
-    const part = (prefix) => {
-      const select = card.querySelector(`[name="${prefix}_surah_number"]`);
-      const surah = SURAHS.find((item) => item.id === Number(select?.value));
-      return {
-        status: value(`${prefix}_status`),
-        amount: value(`${prefix}_amount`),
-        surah_number: Number(select?.value) || null,
-        surah_name: surah?.name || '',
-        juz: value(`${prefix}_juz`) ? Number(value(`${prefix}_juz`)) : null,
-        position: value(`${prefix}_position`),
-        ayah_from: value(`${prefix}_ayah_from`) ? Number(value(`${prefix}_ayah_from`)) : null,
-        ayah_to: value(`${prefix}_ayah_to`) ? Number(value(`${prefix}_ayah_to`)) : null,
-        grade: value(`${prefix}_grade`),
-        score: Number(value(`${prefix}_score`) || 95),
+  function draftFor(student) {
+    if (!drafts.has(student.id)) {
+      const followup = student.followup || {};
+      drafts.set(student.id, {
+        attendance_status: followup.attendance_status || '',
+        attendance_note: followup.attendance_note || '',
+        absence_reason: followup.absence_reason || '',
+        hifz: clone(followup.hifz) || {},
+        revision: clone(followup.revision) || {},
+        performance_level: followup.performance_level || '',
+        today_schedule: clone(followup.today_schedule) || {
+          lesson: { exists: false, title: '', schedule_plan_id: null },
+          activity: { exists: false, title: '', schedule_plan_id: null },
+        },
+        notes: followup.notes || '',
+      });
+    }
+    return drafts.get(student.id);
+  }
+
+  function partFields(student, draft, prefix, title, doneLabel, notDoneLabel) {
+    const part = draft[prefix] || {};
+    const plan = student.active_plans?.find((item) =>
+      prefix === 'hifz' ? item.type === 'hifz' : item.type === 'revision');
+    const selectedSurah = SURAHS.find((surah) => surah.id === Number(part.surah_number)) ||
+      SURAHS.find((surah) => surah.name === student.current_surah) || SURAHS[77];
+    const amount = part.amount || (part.status === 'done' ? '' : plan?.daily_target || '');
+    return `
+      <fieldset class="daily-part" data-part="${prefix}">
+        <legend>${title}</legend>
+        ${plan ? `<p class="daily-plan-target">المطلوب في التخطيط: <strong>${escapeHtml(plan.daily_target)}</strong> • ${escapeHtml(plan.surah_from)} ← ${escapeHtml(plan.surah_to)}</p>` : ''}
+        <div class="daily-toggle-group" role="group" aria-label="${title}">
+          <button type="button" class="daily-toggle ${part.status === 'done' ? 'active' : ''}" data-part-status="done">${doneLabel}</button>
+          <button type="button" class="daily-toggle ${part.status === 'not_done' ? 'active danger' : ''}" data-part-status="not_done">${notDoneLabel}</button>
+        </div>
+        <input type="hidden" name="${prefix}_status" value="${escapeHtml(part.status || '')}" />
+        <div class="daily-part-details form-grid" data-part-details ${part.status === 'done' ? '' : 'hidden'}>
+          <div class="form-group"><label class="form-label">المقدار</label>
+            <input class="form-control" name="${prefix}_amount" value="${escapeHtml(amount)}" placeholder="مثال: وجه واحد / خمس آيات" /></div>
+          <div class="form-group"><label class="form-label">السورة</label>
+            <select class="form-control" name="${prefix}_surah_number">${surahOptions(selectedSurah.id)}</select></div>
+          <div class="form-group"><label class="form-label">الجزء</label>
+            <input class="form-control" type="number" min="1" max="30" name="${prefix}_juz" value="${part.juz || selectedSurah.juz || ''}" /></div>
+          <div class="form-group"><label class="form-label">من آية</label>
+            <input class="form-control" type="number" min="1" name="${prefix}_ayah_from" value="${part.ayah_from || 1}" /></div>
+          <div class="form-group"><label class="form-label">إلى آية / الموضع</label>
+            <input class="form-control" type="number" min="1" name="${prefix}_ayah_to" value="${part.ayah_to || Math.min(10, selectedSurah.ayahs)}" /></div>
+          <div class="form-group"><label class="form-label">الموضع الذي وصل إليه</label>
+            <input class="form-control" name="${prefix}_position" value="${escapeHtml(part.position || '')}" placeholder="مثال: نهاية الوجه الثاني" /></div>
+          <div class="form-group"><label class="form-label">تقييم ${prefix === 'hifz' ? 'التسميع' : 'المراجعة'}</label>
+            <select class="form-control" name="${prefix}_grade">
+              ${GRADES.map(([value, label]) => `<option value="${value}" ${part.grade === value ? 'selected' : ''}>${label}</option>`).join('')}
+            </select></div>
+          <div class="form-group"><label class="form-label">الدرجة</label>
+            <input class="form-control" type="number" min="0" max="100" name="${prefix}_score" value="${part.score ?? 95}" /></div>
+        </div>
+      </fieldset>`;
+  }
+
+  function scheduleField(kind, label, draft) {
+    const plans = (data.today_schedule || []).filter((plan) => plan.kind === kind);
+    const item = draft.today_schedule?.[kind] || { exists: false, title: '', schedule_plan_id: null };
+    const selectedPlan = plans.find((plan) => plan.id === Number(item.schedule_plan_id));
+    const mode = !item.exists ? 'none' : selectedPlan ? String(selectedPlan.id) : 'custom';
+    return `<fieldset class="daily-part daily-schedule-part" data-schedule-kind="${kind}">
+      <legend>هل يوجد ${label} اليوم؟</legend>
+      ${plans.length ? `<p class="daily-plan-target">من التخطيط اليوم: ${plans.map((plan) =>
+        `<strong>${escapeHtml(plan.title)}</strong> (${plan.status === 'done' ? 'منفذ' : 'مخطط'})`).join('، ')}</p>` : ''}
+      <div class="daily-toggle-group" role="group" aria-label="هل يوجد ${label} اليوم؟">
+        <button type="button" class="daily-toggle ${item.exists ? 'active' : ''}" data-schedule-exists="1">نعم، يوجد ${label}</button>
+        <button type="button" class="daily-toggle ${!item.exists ? 'active danger' : ''}" data-schedule-exists="0">لا يوجد</button>
+      </div>
+      <input type="hidden" name="${kind}_exists" value="${item.exists ? '1' : '0'}" />
+      <div class="daily-schedule-details form-grid" data-schedule-details ${item.exists ? '' : 'hidden'}>
+        <div class="form-group full"><label class="form-label">${label} اليوم</label>
+          <select class="form-control" name="${kind}_schedule_plan_id">
+            ${plans.map((plan) => `<option value="${plan.id}" ${mode === String(plan.id) ? 'selected' : ''}>${escapeHtml(plan.title)} — من التخطيط</option>`).join('')}
+            <option value="custom" ${mode === 'custom' ? 'selected' : ''}>${label} آخر غير مخطط</option>
+          </select></div>
+        <div class="form-group full" data-schedule-custom ${mode === 'custom' ? '' : 'hidden'}>
+          <label class="form-label">اسم ${label}</label>
+          <input class="form-control" name="${kind}_title" value="${escapeHtml(mode === 'custom' ? item.title : '')}" placeholder="اكتب اسم ${label} باختصار" />
+        </div>
+      </div>
+    </fieldset>`;
+  }
+
+  function progressHtml() {
+    const total = data.summary?.total || 0;
+    const recorded = data.summary?.recorded || 0;
+    const percentValue = total ? Math.round((recorded / total) * 100) : 0;
+    return `<div class="daily-progress card">
+      <div><strong>تقدم متابعة الحلقة</strong><span>${recorded} من ${total} طالب • المتبقي ${Math.max(0, total - recorded)}</span></div>
+      <div class="progress-track"><div class="progress-fill" style="width:${percentValue}%"></div></div>
+      <strong>${percentValue}٪</strong>
+    </div>`;
+  }
+
+  function alertsHtml() {
+    if (!isTeacher || !data.streak_alerts?.length) return '';
+    return `<section class="card stats-alert-card daily-alert-card">
+      <div class="card-header"><h3 class="card-title">تنبيهات انقطاع التسميع والمراجعة</h3>
+      <span class="badge badge-warning">${data.streak_alerts.length}</span></div>
+      <div class="stats-alert-list">${data.streak_alerts.map((alert) => `
+        <button type="button" data-open-student="${alert.student_id}">
+          ${studentFullName(alert.student_name, 'daily-student-name')}
+          <span>انقطاع ${escapeHtml(alert.type_label)} ${alert.days} ${alert.days === 1 ? 'يوم' : 'أيام'} متتالية</span>
+        </button>`).join('')}</div>
+    </section>`;
+  }
+
+  function studentTiles() {
+    if (!data.students.length) {
+      return `<div class="card empty-state"><h4>لا يوجد طلاب في هذه الحلقة</h4>
+        <p>اختر مركزًا وحلقة فيهما طلاب، أو أضف الطلاب من قسم الطلاب.</p></div>`;
+    }
+    return `<div class="daily-student-tiles" aria-label="طلاب الحلقة">
+      ${data.students.map((student) => {
+        const status = student.followup?.attendance_status;
+        return `<button type="button" class="daily-student-tile ${status ? `recorded status-${status}` : ''}"
+          data-open-student="${student.id}" aria-label="${escapeHtml(student.full_name)}${status ? `، ${ATTENDANCE_LABELS[status]}` : ''}">
+          ${studentFullName(student.full_name, 'daily-tile-name')}
+          ${status ? `<span class="daily-tile-status" title="${ATTENDANCE_LABELS[status]}"></span>` : ''}
+        </button>`;
+      }).join('')}
+    </div>`;
+  }
+
+  function attendancePanel(student) {
+    const draft = draftFor(student);
+    const index = data.students.findIndex((item) => item.id === student.id);
+    return `<section class="card daily-flow-panel" data-student-panel="${student.id}">
+      <div class="daily-flow-head">
+        <button type="button" class="btn btn-ghost btn-sm" data-back-students>رجوع للطلاب</button>
+        <span class="badge badge-info">الطالب ${index + 1} من ${data.students.length}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-history="${student.id}">السجل السابق</button>
+      </div>
+      ${studentFullName(student.full_name, 'daily-flow-student-name')}
+      <p class="section-desc">اختر حالة الطالب. الغائب والمستأذن يُحفظان مباشرة دون تفاصيل التسميع والمراجعة.</p>
+      <div class="daily-attendance-options">
+        ${ATTENDANCE.map(([value, label]) => `
+          <button type="button" class="daily-attendance-option status-${value} ${draft.attendance_status === value ? 'active' : ''}"
+            data-attendance-option="${value}" ${isTeacher ? '' : 'disabled'}>${label}</button>`).join('')}
+      </div>
+      ${isTeacher ? `<div class="form-grid daily-optional-reason">
+        <div class="form-group"><label class="form-label">سبب الغياب أو التأخر (اختياري)</label>
+          <input class="form-control" name="absence_reason" value="${escapeHtml(draft.absence_reason)}" /></div>
+        <div class="form-group"><label class="form-label">ملاحظة الحضور (اختيارية)</label>
+          <input class="form-control" name="attendance_note" value="${escapeHtml(draft.attendance_note)}" /></div>
+      </div>` : ''}
+    </section>`;
+  }
+
+  function detailsPanel(student) {
+    const draft = draftFor(student);
+    const index = data.students.findIndex((item) => item.id === student.id);
+    return `<section class="card daily-flow-panel" data-student-panel="${student.id}">
+      <div class="daily-flow-head">
+        <button type="button" class="btn btn-ghost btn-sm" data-back-attendance>رجوع للحالة</button>
+        <span class="badge badge-success">${ATTENDANCE_LABELS[draft.attendance_status] || ''} • الطالب ${index + 1} من ${data.students.length}</span>
+        <button type="button" class="btn btn-ghost btn-sm" data-history="${student.id}">السجل السابق</button>
+      </div>
+      ${studentFullName(student.full_name, 'daily-flow-student-name')}
+      <div class="daily-parts">
+        ${partFields(student, draft, 'hifz', 'هل سمّع؟', 'سمّع', 'لم يسمّع')}
+        ${partFields(student, draft, 'revision', 'هل راجع؟', 'راجع', 'لم يراجع')}
+      </div>
+      <div class="form-grid daily-notes-grid">
+        <div class="form-group"><label class="form-label">مستوى الأداء العام</label>
+          <select class="form-control" name="performance_level">
+            <option value="">حسب تقييم التسميع/المراجعة</option>
+            ${GRADES.map(([value, label]) => `<option value="${value}" ${draft.performance_level === value ? 'selected' : ''}>${label}</option>`).join('')}
+          </select></div>
+        <div class="form-group"><label class="form-label">سبب التأخر (إن وجد)</label>
+          <input class="form-control" name="absence_reason" value="${escapeHtml(draft.absence_reason)}" /></div>
+      </div>
+      <div class="daily-parts">
+        ${scheduleField('lesson', 'درس', draft)}
+        ${scheduleField('activity', 'نشاط', draft)}
+      </div>
+      <div class="form-group">
+        <label class="form-label">ملاحظات المعلم</label>
+        <textarea class="form-control" name="notes" rows="2">${escapeHtml(draft.notes)}</textarea>
+      </div>
+      <div class="daily-flow-actions">
+        <button type="button" class="btn btn-ghost" data-back-students>الرجوع للطلاب دون حفظ</button>
+        <button type="button" class="btn btn-primary" data-save-current>${icons.check} حفظ والانتقال للطالب التالي</button>
+      </div>
+    </section>`;
+  }
+
+  function summaryPanel() {
+    const summary = data.summary || {};
+    return `<section class="card daily-complete-panel">
+      <span class="daily-complete-icon">${icons.check}</span>
+      <h3>اكتملت متابعة الحلقة</h3>
+      <p>سُجلت متابعة ${summary.recorded || 0} من ${summary.total || 0} طالب في ${formatDateAr(date)}.</p>
+      <div class="planning-overview-stats">
+        <div><span>حاضر</span><strong>${summary.present || 0}</strong></div>
+        <div><span>غائب</span><strong>${summary.absent || 0}</strong></div>
+        <div><span>متأخر</span><strong>${summary.late || 0}</strong></div>
+        <div><span>مستأذن</span><strong>${summary.excused || 0}</strong></div>
+        <div><span>سمّع</span><strong>${summary.hifz_done || 0}</strong></div>
+        <div><span>راجع</span><strong>${summary.revision_done || 0}</strong></div>
+      </div>
+      <p class="section-desc">اضغط أي اسم للمراجعة أو التعديل؛ إعادة الحفظ تحدّث السجل نفسه ولا تكرر الإشعار إلا عند تصحيح جوهري.</p>
+      ${studentTiles()}
+    </section>`;
+  }
+
+  function readPanel(student) {
+    const panel = container.querySelector('[data-student-panel]');
+    const draft = draftFor(student);
+    if (!panel) return draft;
+    const value = (name) => panel.querySelector(`[name="${name}"]`)?.value || '';
+    if (panel.querySelector('[name="absence_reason"]')) draft.absence_reason = value('absence_reason');
+    if (panel.querySelector('[name="attendance_note"]')) draft.attendance_note = value('attendance_note');
+    if (stage === 'details') {
+      const part = (prefix) => {
+        const select = panel.querySelector(`[name="${prefix}_surah_number"]`);
+        const surah = SURAHS.find((item) => item.id === Number(select?.value));
+        return {
+          status: value(`${prefix}_status`),
+          amount: value(`${prefix}_amount`),
+          surah_number: Number(select?.value) || null,
+          surah_name: surah?.name || '',
+          juz: value(`${prefix}_juz`) ? Number(value(`${prefix}_juz`)) : null,
+          position: value(`${prefix}_position`),
+          ayah_from: value(`${prefix}_ayah_from`) ? Number(value(`${prefix}_ayah_from`)) : null,
+          ayah_to: value(`${prefix}_ayah_to`) ? Number(value(`${prefix}_ayah_to`)) : null,
+          grade: value(`${prefix}_grade`),
+          score: Number(value(`${prefix}_score`) || 95),
+        };
       };
-    };
+      draft.hifz = part('hifz');
+      draft.revision = part('revision');
+      draft.performance_level = value('performance_level');
+      draft.notes = value('notes');
+      ['lesson', 'activity'].forEach((kind) => {
+        const exists = value(`${kind}_exists`) === '1';
+        const selected = value(`${kind}_schedule_plan_id`);
+        const plan = (data.today_schedule || []).find((item) => item.id === Number(selected));
+        draft.today_schedule[kind] = {
+          exists,
+          schedule_plan_id: exists && selected !== 'custom' ? Number(selected) || null : null,
+          title: exists ? (plan?.title || value(`${kind}_title`)) : '',
+        };
+      });
+    }
+    drafts.set(student.id, draft);
+    return draft;
+  }
+
+  function payloadFor(student, draft) {
+    const attended = ['present', 'late'].includes(draft.attendance_status);
     return {
-      student_id: Number(card.dataset.studentCard),
+      student_id: student.id,
       center_id: centerId ? Number(centerId) : undefined,
       circle_id: circleId ? Number(circleId) : undefined,
       date,
-      attendance_status: value('attendance_status'),
-      attendance_note: value('attendance_note'),
-      absence_reason: value('absence_reason'),
-      hifz: part('hifz'),
-      revision: part('revision'),
-      notes: value('notes'),
+      attendance_status: draft.attendance_status,
+      attendance_note: draft.attendance_note,
+      absence_reason: draft.absence_reason,
+      hifz: attended ? draft.hifz : { status: '' },
+      revision: attended ? draft.revision : { status: '' },
+      performance_level: attended ? draft.performance_level : '',
+      today_schedule: attended ? draft.today_schedule : {
+        lesson: { exists: false, title: '', schedule_plan_id: null },
+        activity: { exists: false, title: '', schedule_plan_id: null },
+      },
+      notes: draft.notes || '',
     };
   }
 
-  async function saveRecords(records) {
+  async function saveCurrent(student, draft) {
+    const order = data.students.map((item) => item.id);
+    const currentIndex = order.indexOf(student.id);
     const result = await api.post('/daily-followup/bulk', {
       center_id: centerId ? Number(centerId) : undefined,
       circle_id: circleId ? Number(circleId) : undefined,
       date,
-      records,
+      records: [payloadFor(student, draft)],
     });
-    if (result.errors?.length) {
-      showToast(result.errors[0].error, 'error');
-    } else if (result.saved) {
-      showToast(`تم حفظ متابعة ${result.saved} طالب وتحديث الإحصائيات والإشعارات`);
+    if (result.errors?.length) throw new Error(result.errors[0].error);
+    const saved = result.results?.[0];
+    drafts.delete(student.id);
+    await loadData();
+    const remaining = data.students.filter((item) => !item.followup);
+    const next = remaining.find((item) => order.indexOf(item.id) > currentIndex) || remaining[0];
+    if (next) {
+      selectedId = next.id;
+      stage = 'attendance';
     } else {
-      showToast('لا توجد تغييرات جديدة؛ لم تُكرر الإشعارات');
+      selectedId = null;
+      stage = data.students.length ? 'summary' : 'students';
     }
-    await render();
+    const notificationText = saved?.notifications?.length
+      ? ` • حالة الإشعار: ${saved.notifications.map((item) => ({ sent: 'مقبول للإرسال', queued: 'في الانتظار', failed: 'فشل الإرسال', skipped: 'تم التخطي' }[item.status] || item.status)).join('، ')}`
+      : saved?.changed ? ' • لم يُكرر الإشعار لتصحيح غير جوهري' : ' • لا تغييرات جديدة';
+    showToast(`حُفظت متابعة ${student.full_name}${notificationText}`);
+    render();
   }
 
   async function openHistory(studentId) {
     const result = await api.get(`/students/${studentId}/followup-history`);
-    const attendanceLabel = Object.fromEntries(ATTENDANCE);
     const gradeLabel = Object.fromEntries(GRADES);
     const partText = (part, done, notDone) => {
       if (!part?.status) return 'غير مسجل';
@@ -202,11 +389,13 @@ export async function renderDailyView(container, ctx) {
             <article class="history-row">
               <div class="history-row-head">
                 <strong>${formatDateAr(row.date)}</strong>
-                <span class="badge badge-neutral">${attendanceLabel[row.attendance_status] || 'الحضور غير مسجل'}</span>
+                <span class="badge badge-neutral">${ATTENDANCE_LABELS[row.attendance_status] || 'الحضور غير مسجل'}</span>
                 ${isTeacher ? `<button type="button" class="btn btn-ghost btn-sm" data-edit-history="${row.date}">تعديل هذا اليوم</button>` : ''}
               </div>
               <p>${escapeHtml(partText(row.hifz, 'سمّع', 'لم يسمّع'))}</p>
               <p>${escapeHtml(partText(row.revision, 'راجع', 'لم يراجع'))}</p>
+              ${row.today_schedule?.lesson?.exists ? `<p>درس اليوم: ${escapeHtml(row.today_schedule.lesson.title)}</p>` : ''}
+              ${row.today_schedule?.activity?.exists ? `<p>نشاط اليوم: ${escapeHtml(row.today_schedule.activity.title)}</p>` : ''}
               ${row.absence_reason ? `<p>سبب الغياب/التأخر: ${escapeHtml(row.absence_reason)}</p>` : ''}
               ${row.notes ? `<p>ملاحظات المعلم: ${escapeHtml(row.notes)}</p>` : ''}
             </article>`).join('')}
@@ -214,27 +403,35 @@ export async function renderDailyView(container, ctx) {
       `,
       onMount: (root, close) => {
         root.querySelectorAll('[data-edit-history]').forEach((button) =>
-          button.addEventListener('click', () => {
+          button.addEventListener('click', async () => {
             date = button.dataset.editHistory;
+            selectedId = studentId;
+            drafts.delete(studentId);
             close();
+            await loadData();
+            stage = 'attendance';
             render();
           }));
       },
     });
   }
 
-  async function render() {
-    await loadCircles();
-    await loadData();
-    const summary = data.summary || {};
+  function render() {
+    const selected = selectedId ? studentById(selectedId) : null;
+    if (selectedId && !selected) {
+      selectedId = null;
+      stage = 'students';
+    }
+    const allRecorded = data.students.length > 0 && data.summary.recorded >= data.students.length;
+    if (stage === 'summary' && !allRecorded) stage = 'students';
     container.innerHTML = `
       <div class="section-header page-hero">
         <div>
-          <span class="page-eyebrow">المركز ← الحلقة ← الطلاب</span>
+          <span class="page-eyebrow">المتابعة اليومية ← المركز ← الحلقة ← الطلاب</span>
           <h2 class="section-title">المتابعة اليومية</h2>
-          <p class="section-desc">سجّل الحضور والتسميع والمراجعة لجميع طلاب الحلقة من الجوال، ثم احفظ مرة واحدة.</p>
+          <p class="section-desc">اختر المركز ثم الحلقة، ثم اضغط اسم الطالب وسجّل حالته وانتقل تلقائيًا للتالي.</p>
         </div>
-        ${isTeacher ? `<button type="button" class="btn btn-primary" id="save-all-daily" ${data.students.length ? '' : 'disabled'}>${icons.check} حفظ متابعة الحلقة</button>` : ''}
+        <button type="button" class="btn btn-secondary" id="daily-statistics">${icons.barChart} الإحصائيات</button>
       </div>
       <div class="filter-bar hierarchy-filter daily-filter">
         <label>المركز
@@ -252,46 +449,69 @@ export async function renderDailyView(container, ctx) {
         </label>
         <button type="button" class="btn btn-ghost" id="daily-planning">تخطيط الحلقة</button>
       </div>
-      <div class="planning-overview-stats daily-summary">
-        <div><span>الطلاب</span><strong>${summary.total || 0}</strong></div>
-        <div><span>سُجلت متابعتهم</span><strong>${summary.recorded || 0}</strong></div>
-        <div><span>حاضر / غائب</span><strong>${summary.present || 0} / ${summary.absent || 0}</strong></div>
-        <div><span>سمّع / راجع</span><strong>${summary.hifz_done || 0} / ${summary.revision_done || 0}</strong></div>
-      </div>
-      ${data.students.length
-        ? `<div class="daily-student-list">${data.students.map(studentCard).join('')}</div>`
-        : `<div class="card empty-state"><h4>لا يوجد طلاب في هذه الحلقة</h4><p>اختر مركزًا وحلقة فيهما طلاب، أو أضف الطلاب من قسم الطلاب.</p></div>`}
-      ${isTeacher && data.students.length ? `
-        <div class="daily-save-bar">
-          <span>${escapeHtml(data.center?.name || '')} • ${escapeHtml(data.circle?.name || '')} • ${formatDateAr(date)}</span>
-          <button type="button" class="btn btn-primary" id="save-all-daily-bottom">${icons.check} حفظ الكل</button>
-        </div>` : ''}
+      ${progressHtml()}
+      ${alertsHtml()}
+      ${stage === 'summary' ? summaryPanel()
+        : selected && stage === 'details' ? detailsPanel(selected)
+          : selected ? attendancePanel(selected)
+            : studentTiles()}
     `;
     bind();
   }
 
   function bind() {
-    container.querySelector('#daily-center')?.addEventListener('change', (event) => {
-      centerId = Number(event.target.value);
-      circleId = '';
-      render();
+    container.querySelector('#daily-center')?.addEventListener('change', async (event) => {
+      centerId = Number(event.target.value); circleId = ''; selectedId = null; stage = 'students'; drafts.clear();
+      await loadData(); render();
     });
-    container.querySelector('#daily-circle')?.addEventListener('change', (event) => {
-      circleId = Number(event.target.value);
-      render();
+    container.querySelector('#daily-circle')?.addEventListener('change', async (event) => {
+      circleId = Number(event.target.value); selectedId = null; stage = 'students'; drafts.clear();
+      await loadData(); render();
     });
-    container.querySelector('#daily-date')?.addEventListener('change', (event) => {
-      date = event.target.value || todayIso();
-      render();
+    container.querySelector('#daily-date')?.addEventListener('change', async (event) => {
+      date = event.target.value || todayIso(); selectedId = null; stage = 'students'; drafts.clear();
+      await loadData(); render();
     });
     container.querySelector('#daily-planning')?.addEventListener('click', () =>
       navigate('planning', { center_id: Number(centerId), circle_id: Number(circleId) }));
-    container.querySelectorAll('[data-attendance-status]').forEach((button) =>
+    container.querySelector('#daily-statistics')?.addEventListener('click', () =>
+      navigate('statistics', { center_id: Number(centerId), circle_id: Number(circleId), date }));
+    container.querySelectorAll('[data-open-student]').forEach((button) =>
       button.addEventListener('click', () => {
-        const card = button.closest('[data-student-card]');
-        card.querySelector('[name="attendance_status"]').value = button.dataset.attendanceStatus;
-        button.parentElement.querySelectorAll('.daily-toggle').forEach((item) =>
-          item.classList.toggle('active', item === button));
+        selectedId = Number(button.dataset.openStudent);
+        stage = 'attendance';
+        render();
+      }));
+    container.querySelector('[data-back-students]')?.addEventListener('click', () => {
+      const selected = selectedId ? studentById(selectedId) : null;
+      if (selected) readPanel(selected);
+      selectedId = null;
+      stage = data.summary.recorded >= data.students.length && data.students.length ? 'summary' : 'students';
+      render();
+    });
+    container.querySelector('[data-back-attendance]')?.addEventListener('click', () => {
+      const selected = studentById(selectedId);
+      if (selected) readPanel(selected);
+      stage = 'attendance';
+      render();
+    });
+    container.querySelectorAll('[data-history]').forEach((button) =>
+      button.addEventListener('click', () => openHistory(Number(button.dataset.history))));
+    container.querySelectorAll('[data-attendance-option]').forEach((button) =>
+      button.addEventListener('click', async () => {
+        const student = studentById(selectedId);
+        if (!student || !isTeacher) return;
+        const draft = readPanel(student);
+        draft.attendance_status = button.dataset.attendanceOption;
+        drafts.set(student.id, draft);
+        if (['absent', 'excused'].includes(draft.attendance_status)) {
+          button.disabled = true;
+          try { await saveCurrent(student, draft); }
+          catch (error) { showToast(error.message, 'error'); render(); }
+        } else {
+          stage = 'details';
+          render();
+        }
       }));
     container.querySelectorAll('[data-part-status]').forEach((button) =>
       button.addEventListener('click', () => {
@@ -300,41 +520,65 @@ export async function renderDailyView(container, ctx) {
         fieldset.querySelector(`[name="${prefix}_status"]`).value = button.dataset.partStatus;
         button.parentElement.querySelectorAll('.daily-toggle').forEach((item) =>
           item.classList.toggle('active', item === button));
+        fieldset.querySelector('[data-part-details]').hidden = button.dataset.partStatus !== 'done';
+      }));
+    container.querySelectorAll('[data-schedule-exists]').forEach((button) =>
+      button.addEventListener('click', () => {
+        const fieldset = button.closest('[data-schedule-kind]');
+        const kind = fieldset.dataset.scheduleKind;
+        fieldset.querySelector(`[name="${kind}_exists"]`).value = button.dataset.scheduleExists;
+        button.parentElement.querySelectorAll('.daily-toggle').forEach((item) =>
+          item.classList.toggle('active', item === button));
+        fieldset.querySelector('[data-schedule-details]').hidden = button.dataset.scheduleExists !== '1';
+      }));
+    container.querySelectorAll('select[name$="_schedule_plan_id"]').forEach((select) =>
+      select.addEventListener('change', () => {
+        const fieldset = select.closest('[data-schedule-kind]');
+        fieldset.querySelector('[data-schedule-custom]').hidden = select.value !== 'custom';
       }));
     container.querySelectorAll('select[name$="_surah_number"]').forEach((select) =>
       select.addEventListener('change', () => {
         const prefix = select.name.replace('_surah_number', '');
         const surah = SURAHS.find((item) => item.id === Number(select.value));
-        const card = select.closest('[data-student-card]');
+        const panel = select.closest('[data-student-panel]');
         if (surah) {
-          card.querySelector(`[name="${prefix}_juz"]`).value = surah.juz;
-          const ayahTo = card.querySelector(`[name="${prefix}_ayah_to"]`);
+          panel.querySelector(`[name="${prefix}_juz"]`).value = surah.juz;
+          const ayahTo = panel.querySelector(`[name="${prefix}_ayah_to"]`);
           ayahTo.max = surah.ayahs;
           if (Number(ayahTo.value) > surah.ayahs) ayahTo.value = surah.ayahs;
         }
       }));
-    const saveAll = async () => {
-      const records = [...container.querySelectorAll('[data-student-card]')].map(readCard)
-        .filter((record) => record.attendance_status || record.hifz.status ||
-          record.revision.status || record.notes);
-      if (!records.length) {
-        showToast('حدد الحضور أو التسميع أو المراجعة أولًا', 'error');
+    container.querySelector('[data-save-current]')?.addEventListener('click', async (event) => {
+      const student = studentById(selectedId);
+      if (!student) return;
+      const draft = readPanel(student);
+      if (!draft.hifz.status || !draft.revision.status) {
+        showToast('حدد هل سمّع وهل راجع أولًا', 'error');
         return;
       }
-      try { await saveRecords(records); } catch (error) { showToast(error.message, 'error'); }
-    };
-    container.querySelector('#save-all-daily')?.addEventListener('click', saveAll);
-    container.querySelector('#save-all-daily-bottom')?.addEventListener('click', saveAll);
-    container.querySelectorAll('[data-save-one]').forEach((button) =>
-      button.addEventListener('click', async () => {
-        try {
-          await saveRecords([readCard(button.closest('[data-student-card]'))]);
-        } catch (error) { showToast(error.message, 'error'); }
-      }));
-    container.querySelectorAll('[data-history]').forEach((button) =>
-      button.addEventListener('click', () => openHistory(Number(button.dataset.history))));
+      for (const [part, label] of [[draft.hifz, 'التسميع'], [draft.revision, 'المراجعة']]) {
+        if (part.status === 'done' && !part.amount.trim()) {
+          showToast(`اكتب مقدار ${label}`, 'error');
+          return;
+        }
+      }
+      for (const [kind, label] of [['lesson', 'الدرس'], ['activity', 'النشاط']]) {
+        const item = draft.today_schedule[kind];
+        if (item.exists && !item.schedule_plan_id && !item.title.trim()) {
+          showToast(`اكتب اسم ${label} أو اختره من التخطيط`, 'error');
+          return;
+        }
+      }
+      event.currentTarget.disabled = true;
+      try { await saveCurrent(student, draft); }
+      catch (error) { showToast(error.message, 'error'); render(); }
+    });
   }
 
-  await render();
-  if (ctx.student_id) await openHistory(Number(ctx.student_id));
+  await loadData();
+  if (ctx.student_id && studentById(ctx.student_id)) {
+    selectedId = Number(ctx.student_id);
+    stage = 'attendance';
+  }
+  render();
 }

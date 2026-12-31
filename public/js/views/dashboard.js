@@ -163,6 +163,7 @@ export async function renderDashboardView(container, ctx) {
             <button type="button" data-nav="centers">${icons.layers}<span><strong>المراكز والحلقات</strong><small>الهيكل الإداري والإحصائيات</small></span></button>
             <button type="button" data-nav="planning">${icons.target}<span><strong>التخطيط</strong><small>حفظ ومراجعة ودروس وأنشطة</small></span></button>
             <button type="button" data-nav="executed">${icons.checkSquare}<span><strong>المنفذ</strong><small>ما تم تنفيذه فعليًا</small></span></button>
+            <button type="button" data-nav="statistics">${icons.barChart}<span><strong>الإحصائيات</strong><small>تحليل التسميع والمراجعة والانضباط</small></span></button>
             <button type="button" data-nav="messages" data-tab="service">${icons.phone}<span><strong>خدمة العملاء</strong><small>التواصل عبر واتساب</small></span></button>
           `
           : isParent
@@ -180,6 +181,22 @@ export async function renderDashboardView(container, ctx) {
             `
       }
     </div>
+
+    ${isTeacher && data.followupAlerts?.length ? `
+      <section class="card stats-alert-card">
+        <div class="card-header">
+          <div><h3 class="card-title">تنبيهات انقطاع التسميع والمراجعة</h3>
+          <p class="card-subtitle">من سجلات المتابعة الفعلية، دون تكرار التنبيه نفسه</p></div>
+          <button type="button" class="btn btn-secondary btn-sm" data-nav="statistics">الإحصائيات</button>
+        </div>
+        <div class="stats-alert-list">
+          ${data.followupAlerts.map((alert) => `
+            <button type="button" data-alert-student="${alert.student_id}" data-alert-center="${alert.center_id || ''}" data-alert-circle="${alert.circle_id || ''}">
+              ${studentFullName(alert.student_name, 'daily-student-name')}
+              <span>انقطاع ${escapeHtml(alert.type_label)} ${alert.days} ${alert.days === 1 ? 'يوم' : 'أيام'} متتالية • ${escapeHtml(alert.circle_name || '')}</span>
+            </button>`).join('')}
+        </div>
+      </section>` : ''}
 
     ${isTeacher && data.planningSummary ? `
       <section class="card planning-overview">
@@ -351,6 +368,13 @@ export async function renderDashboardView(container, ctx) {
       center_id: option?.dataset.center || centerId || undefined,
       circle_id: event.target.value || undefined,
     });
+  });
+  container.querySelectorAll('[data-alert-student]').forEach((el) => {
+    el.addEventListener('click', () => navigate('daily', {
+      center_id: el.dataset.alertCenter ? Number(el.dataset.alertCenter) : undefined,
+      circle_id: el.dataset.alertCircle ? Number(el.dataset.alertCircle) : undefined,
+      student_id: Number(el.dataset.alertStudent),
+    }));
   });
   container.querySelectorAll('[data-nav]').forEach((el) => {
     el.addEventListener('click', () => navigate(

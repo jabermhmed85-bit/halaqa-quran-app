@@ -10,6 +10,7 @@ import {
   ATT_LABELS,
   previewCertificateModal,
   studentFullName,
+  todayIso,
 } from '../ui.js';
 import { SURAHS } from '../surahs-data.js';
 
@@ -134,76 +135,144 @@ export async function renderStudentsView(container, ctx) {
   }
 
   function openStudentForm(existing = null) {
+    const selectedCenterId = Number(existing?.center_id || filterCenter || centers[0]?.id || 0);
+    const selectedCircle = circles.find((circle) => circle.id === Number(existing?.circle_id));
     openModal({
       title: existing ? 'تعديل بيانات الطالب' : 'إضافة طالب جديد',
+      size: 'lg',
       bodyHtml: `
         <form id="student-form">
-          <div class="form-grid">
-            <div class="form-group full">
-              <label class="form-label">الاسم الكامل للطالب</label>
-              <input class="form-control" name="full_name" required value="${escapeHtml(existing?.full_name || '')}" />
+          <p class="section-desc">الاسم الكامل فقط مطلوب للإضافة السريعة، وبقية الحقول اختيارية ويمكن إكمالها لاحقًا.</p>
+          <fieldset class="student-form-section">
+            <legend>البيانات الشخصية</legend>
+            <div class="form-grid">
+              <div class="form-group full">
+                <label class="form-label">الاسم الكامل للطالب *</label>
+                <input class="form-control" name="full_name" required value="${escapeHtml(existing?.full_name || '')}" placeholder="الاسم الرباعي" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">تاريخ الميلاد</label>
+                <input class="form-control" name="birth_date" type="date" value="${escapeHtml(existing?.birth_date || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">العمر (محسوب تلقائيًا من تاريخ الميلاد)</label>
+                <input class="form-control" name="age" type="number" min="0" max="120" value="${existing?.age ?? ''}" placeholder="اختياري" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">السكن</label>
+                <input class="form-control" name="residence" value="${escapeHtml(existing?.residence || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">المنطقة</label>
+                <input class="form-control" name="area" value="${escapeHtml(existing?.area || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">هاتف الطالب إن وجد</label>
+                <input class="form-control" name="student_phone" inputmode="tel" value="${escapeHtml(existing?.student_phone || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">المستوى في الحلقة</label>
+                <select class="form-control" name="level">
+                  ${['مبتدئ', 'متوسط', 'متقدم']
+                    .map((lvl) => `<option value="${lvl}" ${existing?.level === lvl ? 'selected' : ''}>${lvl}</option>`)
+                    .join('')}
+                </select>
+              </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">العمر</label>
-              <input class="form-control" name="age" type="number" min="4" max="90" value="${existing?.age ?? 12}" />
+          </fieldset>
+          <fieldset class="student-form-section">
+            <legend>البيانات التعليمية</legend>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">المدرسة</label>
+                <input class="form-control" name="school_name" value="${escapeHtml(existing?.school_name || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">الصف</label>
+                <input class="form-control" name="school_grade" value="${escapeHtml(existing?.school_grade || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">المرحلة</label>
+                <input class="form-control" name="school_stage" value="${escapeHtml(existing?.school_stage || '')}" placeholder="ابتدائية / متوسطة / ثانوية" />
+              </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">المستوى</label>
-              <select class="form-control" name="level">
-                ${['مبتدئ', 'متوسط', 'متقدم']
-                  .map((lvl) => `<option value="${lvl}" ${existing?.level === lvl ? 'selected' : ''}>${lvl}</option>`)
-                  .join('')}
-              </select>
+          </fieldset>
+          <fieldset class="student-form-section">
+            <legend>بيانات الحلقة</legend>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">المركز</label>
+                <select class="form-control" name="center_id" id="student-center">
+                  <option value="">غير محدد حاليًا</option>
+                  ${centers.map((center) => `<option value="${center.id}" ${selectedCenterId === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">الحلقة</label>
+                <select class="form-control" name="circle_id" id="student-circle">
+                  <option value="" data-teacher="">بدون حلقة حالياً</option>
+                  ${circles
+                    .map((c) => `<option value="${c.id}" data-center="${c.center_id || ''}" data-teacher="${escapeHtml(c.teacher_name || '')}" ${Number(existing?.circle_id) === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
+                    .join('')}
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label">اسم المعلم</label>
+                <input class="form-control" id="student-teacher" readonly value="${escapeHtml(existing?.teacher_name || selectedCircle?.teacher_name || '')}" placeholder="يظهر تلقائيًا من الحلقة" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">تاريخ الالتحاق</label>
+                <input class="form-control" name="joined_at" type="date" value="${escapeHtml(String(existing?.joined_at || todayIso()).slice(0, 10))}" />
+              </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">المركز</label>
-              <select class="form-control" name="center_id" id="student-center">
-                ${centers.map((center) => `<option value="${center.id}" ${Number(existing?.center_id || filterCenter || centers[0]?.id) === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
-              </select>
+          </fieldset>
+          <fieldset class="student-form-section">
+            <legend>بيانات ولي الأمر</legend>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">اسم ولي الأمر</label>
+                <input class="form-control" name="guardian_name" value="${escapeHtml(existing?.guardian_name || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">هاتف ولي الأمر</label>
+                <input class="form-control" name="guardian_phone" inputmode="tel" value="${escapeHtml(existing?.guardian_phone || '')}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">صلة القرابة</label>
+                <input class="form-control" name="guardian_relation" value="${escapeHtml(existing?.guardian_relation || '')}" placeholder="أب / أم / أخ..." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">ربط بحساب ولي أمر</label>
+                <select class="form-control" name="parent_id">
+                  <option value="">غير مرتبط بحساب</option>
+                  ${parents
+                    .map((p) => `<option value="${p.id}" ${Number(existing?.parent_id) === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`)
+                    .join('')}
+                </select>
+              </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">الحلقة</label>
-              <select class="form-control" name="circle_id" id="student-circle">
-                <option value="">بدون حلقة حالياً</option>
-                ${circles
-                  .map((c) => `<option value="${c.id}" data-center="${c.center_id || ''}" ${Number(existing?.circle_id) === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
-                  .join('')}
-              </select>
+          </fieldset>
+          <fieldset class="student-form-section">
+            <legend>الحفظ الحالي والملاحظات</legend>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="form-label">الأجزاء المحفوظة</label>
+                <input class="form-control" name="total_juz_memorized" type="number" step="0.5" min="0" max="30" value="${existing?.total_juz_memorized ?? 0}" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">السورة الحالية</label>
+                <select class="form-control" name="current_surah">
+                  ${SURAHS.map(
+                    (s) => `<option value="${s.name}" ${existing?.current_surah === s.name ? 'selected' : ''}>${s.id}. ${s.name}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div class="form-group full">
+                <label class="form-label">ملاحظات تربوية وتعليمية</label>
+                <textarea class="form-control" name="notes">${escapeHtml(existing?.notes || '')}</textarea>
+              </div>
             </div>
-            <div class="form-group">
-              <label class="form-label">ربط بحساب ولي أمر</label>
-              <select class="form-control" name="parent_id">
-                <option value="">غير مرتبط بحساب</option>
-                ${parents
-                  .map((p) => `<option value="${p.id}" ${Number(existing?.parent_id) === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`)
-                  .join('')}
-              </select>
-            </div>
-            <div class="form-group">
-              <label class="form-label">اسم ولي الأمر</label>
-              <input class="form-control" name="guardian_name" value="${escapeHtml(existing?.guardian_name || '')}" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">رقم جوال ولي الأمر</label>
-              <input class="form-control" name="guardian_phone" value="${escapeHtml(existing?.guardian_phone || '')}" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">الأجزاء المحفوظة</label>
-              <input class="form-control" name="total_juz_memorized" type="number" step="0.5" min="0" max="30" value="${existing?.total_juz_memorized ?? 0}" />
-            </div>
-            <div class="form-group">
-              <label class="form-label">السورة الحالية</label>
-              <select class="form-control" name="current_surah">
-                ${SURAHS.map(
-                  (s) => `<option value="${s.name}" ${existing?.current_surah === s.name ? 'selected' : ''}>${s.id}. ${s.name}</option>`
-                ).join('')}
-              </select>
-            </div>
-            <div class="form-group full">
-              <label class="form-label">ملاحظات تربوية وتعليمية</label>
-              <textarea class="form-control" name="notes">${escapeHtml(existing?.notes || '')}</textarea>
-            </div>
-          </div>
+          </fieldset>
           <div class="modal-footer">
             <button type="button" class="btn btn-secondary" id="st-cancel">إلغاء</button>
             <button type="submit" class="btn btn-primary">${existing ? 'حفظ التعديلات' : 'إضافة الطالب'}</button>
@@ -213,14 +282,38 @@ export async function renderStudentsView(container, ctx) {
       onMount: (root, close) => {
         const centerSelect = root.querySelector('#student-center');
         const circleSelect = root.querySelector('#student-circle');
+        const teacherInput = root.querySelector('#student-teacher');
+        const birthInput = root.querySelector('[name="birth_date"]');
+        const ageInput = root.querySelector('[name="age"]');
+        const syncAge = () => {
+          if (!birthInput.value) {
+            ageInput.readOnly = false;
+            return;
+          }
+          const birth = new Date(`${birthInput.value}T00:00:00`);
+          const now = new Date();
+          let age = now.getFullYear() - birth.getFullYear();
+          if (now.getMonth() < birth.getMonth() ||
+              (now.getMonth() === birth.getMonth() && now.getDate() < birth.getDate())) age -= 1;
+          ageInput.value = Math.max(0, age);
+          ageInput.readOnly = true;
+        };
         const syncCircles = () => {
           circleSelect.querySelectorAll('option[data-center]').forEach((option) => {
-            option.hidden = option.dataset.center !== centerSelect.value;
+            option.hidden = Boolean(centerSelect.value) && option.dataset.center !== centerSelect.value;
           });
           if (circleSelect.selectedOptions[0]?.hidden) circleSelect.value = '';
+          teacherInput.value = circleSelect.selectedOptions[0]?.dataset.teacher || '';
         };
         centerSelect?.addEventListener('change', syncCircles);
+        circleSelect?.addEventListener('change', () => {
+          const circle = circles.find((item) => item.id === Number(circleSelect.value));
+          if (circle?.center_id) centerSelect.value = String(circle.center_id);
+          syncCircles();
+        });
+        birthInput?.addEventListener('change', syncAge);
         syncCircles();
+        syncAge();
         root.querySelector('#st-cancel')?.addEventListener('click', close);
         root.querySelector('#student-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
@@ -268,6 +361,24 @@ export async function renderStudentsView(container, ctx) {
         </div>
 
         ${s.notes ? `<div style="margin-bottom:16px; padding:12px 14px; background:var(--emerald-50); border-radius:var(--radius-sm); font-size:0.88rem; color:var(--emerald-900);"><strong>ملاحظة المعلم:</strong> ${escapeHtml(s.notes)}</div>` : ''}
+
+        <div class="student-profile-grid">
+          <div><span>تاريخ الميلاد</span><strong>${s.birth_date ? formatDateAr(s.birth_date) : 'غير مسجل'}</strong></div>
+          <div><span>العمر</span><strong>${s.age ?? 'غير مسجل'}${s.age != null ? ' سنة' : ''}</strong></div>
+          <div><span>السكن</span><strong>${escapeHtml(s.residence || 'غير مسجل')}</strong></div>
+          <div><span>المنطقة</span><strong>${escapeHtml(s.area || 'غير مسجلة')}</strong></div>
+          <div><span>هاتف الطالب</span><strong>${escapeHtml(s.student_phone || 'غير مسجل')}</strong></div>
+          <div><span>المدرسة</span><strong>${escapeHtml(s.school_name || 'غير مسجلة')}</strong></div>
+          <div><span>الصف</span><strong>${escapeHtml(s.school_grade || 'غير مسجل')}</strong></div>
+          <div><span>المرحلة</span><strong>${escapeHtml(s.school_stage || 'غير مسجلة')}</strong></div>
+          <div><span>المركز</span><strong>${escapeHtml(s.center_name || 'غير محدد')}</strong></div>
+          <div><span>الحلقة</span><strong>${escapeHtml(s.circle_name || 'بدون حلقة')}</strong></div>
+          <div><span>اسم المعلم</span><strong>${escapeHtml(s.teacher_name || 'غير مسجل')}</strong></div>
+          <div><span>تاريخ الالتحاق</span><strong>${s.joined_at ? formatDateAr(String(s.joined_at).slice(0, 10)) : 'غير مسجل'}</strong></div>
+          <div><span>ولي الأمر</span><strong>${escapeHtml(s.guardian_name || 'غير مسجل')}</strong></div>
+          <div><span>هاتف ولي الأمر</span><strong>${escapeHtml(s.guardian_phone || 'غير مسجل')}</strong></div>
+          <div><span>صلة القرابة</span><strong>${escapeHtml(s.guardian_relation || 'غير مسجلة')}</strong></div>
+        </div>
 
         <div class="grid-2" style="margin-bottom:16px;">
           <div>
