@@ -7,6 +7,10 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+export function studentFullName(name, extraClass = '') {
+  return `<span class="student-full-name ${extraClass}" title="${escapeHtml(name || '')}">${escapeHtml(name || '')}</span>`;
+}
+
 export const ROLE_LABELS = {
   teacher: 'المعلم / المحفّظ',
   student: 'الطالب',
@@ -135,7 +139,7 @@ export function renderCertificateMarkup(cert) {
         </div>
         <h2 class="cert-heading">${escapeHtml(cert.title || 'شهادة شكر وتقدير')}</h2>
         <div style="color: var(--ink-muted); font-size: 0.95rem;">يُمنح الطالب المتميز</div>
-        <div class="cert-student-name">${escapeHtml(cert.student_name || '')}</div>
+        <div class="cert-student-name student-full-name">${escapeHtml(cert.student_name || '')}</div>
         <p class="cert-body">
           ${escapeHtml(cert.reason || '')}
           ${cert.surah_or_juz ? `<br><strong style="color: var(--emerald-800);">المقدار: ${escapeHtml(cert.surah_or_juz)}</strong>` : ''}

@@ -9,23 +9,27 @@ import {
   GRADE_LABELS,
   ATT_LABELS,
   previewCertificateModal,
+  studentFullName,
 } from '../ui.js';
 import { SURAHS } from '../surahs-data.js';
 
 export async function renderStudentsView(container, ctx) {
-  const { user } = ctx;
+  const { user, navigate } = ctx;
   const isTeacher = user.role === 'teacher';
-  const [circles, parents] = await Promise.all([
+  const [centers, circles, parents] = await Promise.all([
+    api.get('/centers'),
     api.get('/circles'),
     isTeacher ? api.get('/parents') : Promise.resolve([]),
   ]);
 
-  let filterCircle = '';
+  let filterCenter = ctx.center_id ? String(ctx.center_id) : '';
+  let filterCircle = ctx.circle_id ? String(ctx.circle_id) : '';
   let filterLevel = '';
   let searchQ = '';
 
   async function loadAndRenderTable() {
     const params = new URLSearchParams();
+    if (filterCenter) params.set('center_id', filterCenter);
     if (filterCircle) params.set('circle_id', filterCircle);
     if (filterLevel) params.set('level', filterLevel);
     if (searchQ) params.set('q', searchQ);
@@ -41,11 +45,11 @@ export async function renderStudentsView(container, ctx) {
 
     listEl.innerHTML = `
       <div class="table-wrap">
-        <table>
+        <table class="students-table">
           <thead>
             <tr>
               <th>الطالب</th>
-              <th>الحلقة</th>
+              <th>المركز / الحلقة</th>
               <th>المستوى</th>
               <th>مقدار الحفظ</th>
               <th>آخر سورة</th>
@@ -64,12 +68,12 @@ export async function renderStudentsView(container, ctx) {
                     <div style="display:flex; align-items:center; gap:10px;">
                       <div class="avatar avatar-emerald">${escapeHtml(initials(s.full_name))}</div>
                       <div>
-                        <div style="font-weight:700; color:var(--emerald-900);">${escapeHtml(s.full_name)}</div>
+                        <div style="font-weight:700; color:var(--emerald-900);">${studentFullName(s.full_name)}</div>
                         <div style="font-size:0.76rem; color:var(--ink-muted);">${escapeHtml(s.guardian_name || '—')} ${s.guardian_phone ? `• ${escapeHtml(s.guardian_phone)}` : ''}</div>
                       </div>
                     </div>
                   </td>
-                  <td>${escapeHtml(s.circle_name || 'غير محدد')}</td>
+                  <td>${escapeHtml(s.center_name || 'غير محدد')}<div style="font-size:0.78rem; color:var(--ink-muted);">${escapeHtml(s.circle_name || 'بدون حلقة')}</div></td>
                   <td><span class="badge badge-emerald">${escapeHtml(s.level)}</span></td>
                   <td class="tabular"><strong>${s.total_juz_memorized}</strong> جزء</td>
                   <td>${escapeHtml(s.current_surah)} <span style="color:var(--ink-muted)">(${s.current_ayah})</span></td>
@@ -78,6 +82,7 @@ export async function renderStudentsView(container, ctx) {
                   <td>
                     <div style="display:flex; gap:4px;">
                       <button type="button" class="btn btn-secondary btn-sm" data-view-student="${s.id}">${icons.eye} الملف</button>
+                      <button type="button" class="btn btn-ghost btn-sm" data-student-history="${s.id}">سجل المتابعة</button>
                       ${s.guardian_phone ? `<a class="icon-btn" href="https://wa.me/${String(s.guardian_phone).replace(/\\D/g, '')}" target="_blank" rel="noopener" title="التواصل عبر واتساب">${icons.phone}</a>` : ''}
                       ${
                         isTeacher
@@ -95,6 +100,16 @@ export async function renderStudentsView(container, ctx) {
       </div>
     `;
 
+    listEl.querySelectorAll('[data-student-history]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const student = students.find((item) => item.id === Number(btn.dataset.studentHistory));
+        navigate('daily', {
+          center_id: student?.center_id,
+          circle_id: student?.circle_id,
+          student_id: student?.id,
+        });
+      });
+    });
     listEl.querySelectorAll('[data-view-student]').forEach((btn) => {
       btn.addEventListener('click', () => openStudentProfile(Number(btn.dataset.viewStudent)));
     });
@@ -141,11 +156,17 @@ export async function renderStudentsView(container, ctx) {
               </select>
             </div>
             <div class="form-group">
+              <label class="form-label">المركز</label>
+              <select class="form-control" name="center_id" id="student-center">
+                ${centers.map((center) => `<option value="${center.id}" ${Number(existing?.center_id || filterCenter || centers[0]?.id) === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="form-group">
               <label class="form-label">الحلقة</label>
-              <select class="form-control" name="circle_id">
+              <select class="form-control" name="circle_id" id="student-circle">
                 <option value="">بدون حلقة حالياً</option>
                 ${circles
-                  .map((c) => `<option value="${c.id}" ${Number(existing?.circle_id) === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
+                  .map((c) => `<option value="${c.id}" data-center="${c.center_id || ''}" ${Number(existing?.circle_id) === c.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
                   .join('')}
               </select>
             </div>
@@ -190,6 +211,16 @@ export async function renderStudentsView(container, ctx) {
         </form>
       `,
       onMount: (root, close) => {
+        const centerSelect = root.querySelector('#student-center');
+        const circleSelect = root.querySelector('#student-circle');
+        const syncCircles = () => {
+          circleSelect.querySelectorAll('option[data-center]').forEach((option) => {
+            option.hidden = option.dataset.center !== centerSelect.value;
+          });
+          if (circleSelect.selectedOptions[0]?.hidden) circleSelect.value = '';
+        };
+        centerSelect?.addEventListener('change', syncCircles);
+        syncCircles();
         root.querySelector('#st-cancel')?.addEventListener('click', close);
         root.querySelector('#student-form')?.addEventListener('submit', async (e) => {
           e.preventDefault();
@@ -224,9 +255,9 @@ export async function renderStudentsView(container, ctx) {
           <div style="display:flex; align-items:center; gap:12px;">
             <div class="avatar avatar-lg">${escapeHtml(initials(s.full_name))}</div>
             <div>
-              <h3 style="color:var(--emerald-900);">${escapeHtml(s.full_name)}</h3>
+              <h3 style="color:var(--emerald-900);">${studentFullName(s.full_name)}</h3>
               <div style="font-size:0.84rem; color:var(--ink-secondary);">
-                ${escapeHtml(s.circle_name || 'بدون حلقة')} • المستوى: ${escapeHtml(s.level)} • العمر: ${s.age} سنة
+                ${escapeHtml(s.center_name || 'بدون مركز')} • ${escapeHtml(s.circle_name || 'بدون حلقة')} • المستوى: ${escapeHtml(s.level)} • العمر: ${s.age} سنة
               </div>
               <div style="font-size:0.8rem; color:var(--ink-muted); margin-top:2px;">
                 مقدار الحفظ: <strong>${s.total_juz_memorized} جزء</strong> • آخر موضع: ${escapeHtml(s.current_surah)} (آية ${s.current_ayah})
@@ -311,9 +342,13 @@ export async function renderStudentsView(container, ctx) {
       isTeacher
         ? `<div class="filter-bar">
             <input type="search" class="form-control search-input" id="st-search" placeholder="ابحث باسم الطالب أو ولي الأمر أو السورة..." />
+            <select class="form-control" id="st-filter-center">
+              <option value="">كل المراكز</option>
+              ${centers.map((center) => `<option value="${center.id}" ${filterCenter === String(center.id) ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+            </select>
             <select class="form-control" id="st-filter-circle">
               <option value="">كل الحلقات</option>
-              ${circles.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
+              ${circles.map((c) => `<option value="${c.id}" data-center="${c.center_id || ''}" ${filterCircle === String(c.id) ? 'selected' : ''}>${escapeHtml(c.name)}</option>`).join('')}
             </select>
             <select class="form-control" id="st-filter-level">
               <option value="">كل المستويات</option>
@@ -333,6 +368,22 @@ export async function renderStudentsView(container, ctx) {
   container.querySelector('#add-student-btn')?.addEventListener('click', () => openStudentForm());
   container.querySelector('#st-search')?.addEventListener('input', (e) => {
     searchQ = e.target.value;
+    loadAndRenderTable();
+  });
+  const syncCircleFilter = () => {
+    container.querySelectorAll('#st-filter-circle option[data-center]').forEach((option) => {
+      option.hidden = Boolean(filterCenter) && option.dataset.center !== filterCenter;
+    });
+  };
+  syncCircleFilter();
+  container.querySelector('#st-filter-center')?.addEventListener('change', (e) => {
+    filterCenter = e.target.value;
+    const selected = container.querySelector('#st-filter-circle')?.selectedOptions[0];
+    if (selected?.dataset.center && selected.dataset.center !== filterCenter) {
+      filterCircle = '';
+      container.querySelector('#st-filter-circle').value = '';
+    }
+    syncCircleFilter();
     loadAndRenderTable();
   });
   container.querySelector('#st-filter-circle')?.addEventListener('change', (e) => {

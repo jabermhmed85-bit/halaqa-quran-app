@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { escapeHtml, todayIso, formatDateAr, ATT_LABELS, icons, showToast } from '../ui.js';
+import { escapeHtml, todayIso, formatDateAr, ATT_LABELS, icons, showToast, studentFullName } from '../ui.js';
 
 export async function renderAttendanceView(container, ctx) {
   const { user } = ctx;
@@ -83,7 +83,7 @@ export async function renderAttendanceView(container, ctx) {
                   const st = draftState.get(r.student_id).status;
                   return `
                   <tr data-sid="${r.student_id}">
-                    <td><strong>${escapeHtml(r.full_name)}</strong></td>
+                    <td><strong>${studentFullName(r.full_name)}</strong></td>
                     <td style="color:var(--ink-muted); font-size:0.86rem;">${escapeHtml(r.circle_name || '—')}</td>
                     <td>
                       <div class="att-toggle-group">
@@ -194,7 +194,7 @@ export async function renderAttendanceView(container, ctx) {
                   return `
                   <tr>
                     <td>${escapeHtml(formatDateAr(h.date))}</td>
-                    <td><strong>${escapeHtml(h.student_name)}</strong></td>
+                    <td><strong>${studentFullName(h.student_name)}</strong></td>
                     <td>${escapeHtml(h.circle_name || '—')}</td>
                     <td><span class="badge ${st.badge}">${st.label}</span></td>
                     <td style="color:var(--ink-muted); font-size:0.85rem;">${escapeHtml(h.note || '—')}</td>

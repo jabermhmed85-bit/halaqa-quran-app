@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { escapeHtml, formatDateAr, icons, showToast } from '../ui.js';
+import { escapeHtml, formatDateAr, icons, showToast, studentFullName } from '../ui.js';
 
 function statusLabel(status) {
   return {
@@ -198,7 +198,7 @@ export async function renderMessagesView(container, ctx) {
                   ${deliveries.map((item) => `
                     <tr>
                       <td data-label="المستلم">${escapeHtml(item.recipient_name || '—')}<small dir="ltr">${escapeHtml(item.recipient_phone)}</small></td>
-                      <td data-label="النوع">${escapeHtml(item.event_type || item.category || 'عام')}${item.student_name ? `<small>${escapeHtml(item.student_name)}</small>` : ''}</td>
+                      <td data-label="النوع">${escapeHtml(item.event_type || item.category || 'عام')}${item.student_name ? `<small>${studentFullName(item.student_name)}</small>` : ''}</td>
                       <td data-label="الرسالة"><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.body)}</p>
                         ${item.duplicate_count > 1 ? `<span class="badge badge-info">مكررة ${item.duplicate_count} مرات — معروضة مرة واحدة</span>` : ''}</td>
                       <td data-label="الحالة"><span class="badge ${item.status === 'failed' ? 'badge-warning' : item.status === 'delivered' || item.status === 'read' ? 'badge-success' : 'badge-info'}">${statusLabel(item.status)}</span></td>
@@ -244,7 +244,7 @@ export async function renderMessagesView(container, ctx) {
           <thead><tr><th>الطالب</th><th>ولي الأمر</th><th>رقم واتساب</th><th>حفظ</th></tr></thead>
           <tbody>${recipients.guardians.map((item) => `
             <tr data-guardian-row="${item.student_id}">
-              <td>${escapeHtml(item.student_name)}</td>
+              <td>${studentFullName(item.student_name)}</td>
               <td><input class="form-control" name="guardian_name" value="${escapeHtml(item.guardian_name || '')}"></td>
               <td><input class="form-control" name="guardian_phone" value="${escapeHtml(item.guardian_phone || '')}" placeholder="9677XXXXXXXX"></td>
               <td><button type="button" class="btn btn-secondary btn-sm" data-save-guardian="${item.student_id}">حفظ</button></td>

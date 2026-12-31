@@ -8,6 +8,7 @@ import {
   icons,
   openModal,
   showToast,
+  studentFullName,
 } from '../ui.js';
 import { SURAHS } from '../surahs-data.js';
 
@@ -119,7 +120,7 @@ export async function renderPlansView(container, ctx) {
                     </div>
                     <h3 style="font-size:1.08rem; color:var(--emerald-900);">${escapeHtml(p.title)}</h3>
                     <div style="font-size:0.84rem; color:var(--ink-muted); margin-top:2px;">
-                      الطالب: <strong style="color:var(--ink-secondary)">${escapeHtml(p.student_name)}</strong>
+                      الطالب: <strong style="color:var(--ink-secondary)">${studentFullName(p.student_name)}</strong>
                     </div>
                   </div>
                   ${

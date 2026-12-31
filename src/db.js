@@ -33,6 +33,19 @@ function initSchema() {
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS centers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      location TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      description TEXT DEFAULT '',
+      is_default INTEGER NOT NULL DEFAULT 0,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+
     CREATE TABLE IF NOT EXISTS circles (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -508,6 +521,204 @@ function initSchema() {
       ON notifications(user_id, is_read, send_at, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_whatsapp_deliveries_log_group
       ON whatsapp_deliveries(recipient_phone, event_type, status, created_at DESC);
+  `);
+
+  // الهيكل الإداري والمتابعة اليومية: إضافات غير مدمرة. البيانات القديمة
+  // تُربط بمركز افتراضي واحد ولا تُنقل أو تُحذف، والتقرير لا يتغير.
+  addColumn('circles', 'center_id', 'INTEGER REFERENCES centers(id) ON DELETE SET NULL');
+  addColumn('students', 'center_id', 'INTEGER REFERENCES centers(id) ON DELETE SET NULL');
+  addColumn('planning_groups', 'center_id', 'INTEGER REFERENCES centers(id) ON DELETE SET NULL');
+  addColumn('schedule_plans', 'center_id', 'INTEGER REFERENCES centers(id) ON DELETE SET NULL');
+  addColumn('schedule_plans', 'objectives', `TEXT DEFAULT ''`);
+  addColumn('schedule_plans', 'details', `TEXT DEFAULT ''`);
+  addColumn('schedule_plans', 'start_time', `TEXT DEFAULT ''`);
+  addColumn('schedule_plans', 'end_time', `TEXT DEFAULT ''`);
+  addColumn('attendance', 'reason', `TEXT DEFAULT ''`);
+  addColumn('recitations', 'amount_text', `TEXT DEFAULT ''`);
+  addColumn('recitations', 'juz_number', 'INTEGER');
+  addColumn('recitations', 'position_text', `TEXT DEFAULT ''`);
+  addColumn('recitations', 'daily_followup_id', 'INTEGER');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_followups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL,
+      circle_id INTEGER,
+      center_id INTEGER,
+      date TEXT NOT NULL,
+      attendance_status TEXT CHECK(attendance_status IN ('present','absent','late','excused')),
+      attendance_note TEXT DEFAULT '',
+      absence_reason TEXT DEFAULT '',
+      hifz_status TEXT CHECK(hifz_status IN ('done','not_done')),
+      hifz_amount TEXT DEFAULT '',
+      hifz_surah_number INTEGER,
+      hifz_surah_name TEXT DEFAULT '',
+      hifz_juz INTEGER,
+      hifz_position TEXT DEFAULT '',
+      hifz_ayah_from INTEGER,
+      hifz_ayah_to INTEGER,
+      hifz_grade TEXT CHECK(hifz_grade IN ('excellent','very_good','good','needs_review')),
+      hifz_score INTEGER,
+      hifz_recitation_id INTEGER,
+      revision_status TEXT CHECK(revision_status IN ('done','not_done')),
+      revision_amount TEXT DEFAULT '',
+      revision_surah_number INTEGER,
+      revision_surah_name TEXT DEFAULT '',
+      revision_juz INTEGER,
+      revision_position TEXT DEFAULT '',
+      revision_ayah_from INTEGER,
+      revision_ayah_to INTEGER,
+      revision_grade TEXT CHECK(revision_grade IN ('excellent','very_good','good','needs_review')),
+      revision_score INTEGER,
+      revision_recitation_id INTEGER,
+      notes TEXT DEFAULT '',
+      points_awarded INTEGER NOT NULL DEFAULT 0,
+      recorded_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE(student_id, date),
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE,
+      FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE SET NULL,
+      FOREIGN KEY (center_id) REFERENCES centers(id) ON DELETE SET NULL,
+      FOREIGN KEY (hifz_recitation_id) REFERENCES recitations(id) ON DELETE SET NULL,
+      FOREIGN KEY (revision_recitation_id) REFERENCES recitations(id) ON DELETE SET NULL,
+      FOREIGN KEY (recorded_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_centers_default ON centers(is_default, id);
+    CREATE INDEX IF NOT EXISTS idx_circles_center ON circles(center_id, id);
+    CREATE INDEX IF NOT EXISTS idx_students_center_circle ON students(center_id, circle_id, id);
+    CREATE INDEX IF NOT EXISTS idx_planning_groups_center_circle
+      ON planning_groups(center_id, circle_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_schedule_plans_center_circle
+      ON schedule_plans(center_id, circle_id, kind, status, date);
+    CREATE INDEX IF NOT EXISTS idx_daily_followups_circle_date
+      ON daily_followups(circle_id, date DESC, student_id);
+    CREATE INDEX IF NOT EXISTS idx_daily_followups_center_date
+      ON daily_followups(center_id, date DESC);
+    CREATE INDEX IF NOT EXISTS idx_daily_followups_student_date
+      ON daily_followups(student_id, date DESC);
+  `);
+  let defaultCenter = db.prepare(`SELECT * FROM centers ORDER BY is_default DESC, id ASC LIMIT 1`).get();
+  if (!defaultCenter) {
+    const hasLegacy = db.prepare(
+      `SELECT (SELECT COUNT(*) FROM circles) + (SELECT COUNT(*) FROM students) AS cnt`
+    ).get().cnt > 0;
+    if (hasLegacy) {
+      const teacher = db.prepare(`SELECT id FROM users WHERE role = 'teacher' ORDER BY id LIMIT 1`).get();
+      const result = db.prepare(
+        `INSERT INTO centers (name, location, description, is_default, created_by)
+         VALUES (?, ?, ?, 1, ?)`
+      ).run(
+        'مركز الصحابة لتعليم القرآن الكريم',
+        'عتق – الجول القبلي، شبوة',
+        'المركز الافتراضي للبيانات الموجودة قبل إضافة إدارة المراكز',
+        teacher?.id || null
+      );
+      defaultCenter = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(Number(result.lastInsertRowid));
+    }
+  }
+  if (defaultCenter) {
+    db.prepare(`UPDATE centers SET is_default = CASE WHEN id = ? THEN 1 ELSE 0 END`).run(defaultCenter.id);
+    db.prepare(`UPDATE circles SET center_id = ? WHERE center_id IS NULL`).run(defaultCenter.id);
+    db.prepare(`
+      UPDATE students
+         SET center_id = COALESCE(
+           (SELECT c.center_id FROM circles c WHERE c.id = students.circle_id),
+           ?
+         )
+       WHERE center_id IS NULL
+    `).run(defaultCenter.id);
+    db.prepare(`
+      UPDATE planning_groups
+         SET center_id = COALESCE(
+           (SELECT c.center_id FROM circles c WHERE c.id = planning_groups.circle_id),
+           (SELECT s.center_id FROM students s WHERE s.id = planning_groups.student_id),
+           ?
+         )
+       WHERE center_id IS NULL
+    `).run(defaultCenter.id);
+    db.prepare(`
+      UPDATE schedule_plans
+         SET center_id = COALESCE(
+           (SELECT c.center_id FROM circles c WHERE c.id = schedule_plans.circle_id),
+           (SELECT g.center_id FROM planning_groups g WHERE g.id = schedule_plans.planning_group_id),
+           ?
+         )
+       WHERE center_id IS NULL
+    `).run(defaultCenter.id);
+  }
+  // Backfill one daily summary per student/date from legacy attendance and
+  // recitations. Original rows remain untouched and linked where possible.
+  db.exec(`
+    INSERT OR IGNORE INTO daily_followups (
+      student_id, circle_id, center_id, date, attendance_status, attendance_note,
+      absence_reason, recorded_by
+    )
+    SELECT a.student_id, a.circle_id,
+           COALESCE(s.center_id, c.center_id), a.date, a.status, a.note,
+           COALESCE(a.reason, ''), a.recorded_by
+      FROM attendance a
+      JOIN students s ON s.id = a.student_id
+      LEFT JOIN circles c ON c.id = a.circle_id;
+    INSERT OR IGNORE INTO daily_followups (
+      student_id, circle_id, center_id, date, recorded_by
+    )
+    SELECT r.student_id, COALESCE(r.circle_id, s.circle_id),
+           COALESCE(s.center_id, c.center_id), r.date, r.recorded_by
+      FROM recitations r
+      JOIN students s ON s.id = r.student_id
+      LEFT JOIN circles c ON c.id = COALESCE(r.circle_id, s.circle_id)
+     WHERE r.type IN ('hifz', 'revision_near', 'revision_far');
+  `);
+  const legacyRecitations = db.prepare(`
+    SELECT r.* FROM recitations r
+     WHERE r.type IN ('hifz', 'revision_near', 'revision_far')
+       AND NOT EXISTS (
+         SELECT 1 FROM daily_followups d
+          WHERE d.hifz_recitation_id = r.id OR d.revision_recitation_id = r.id
+       )
+     ORDER BY r.date ASC, r.id ASC
+  `).all();
+  legacyRecitations.forEach((rec) => {
+    const prefix = rec.type === 'hifz' ? 'hifz' : 'revision';
+    db.prepare(`
+      UPDATE daily_followups
+         SET ${prefix}_status = 'done',
+             ${prefix}_amount = COALESCE(NULLIF(${prefix}_amount, ''), ?),
+             ${prefix}_surah_number = ?,
+             ${prefix}_surah_name = ?,
+             ${prefix}_juz = ?,
+             ${prefix}_position = COALESCE(NULLIF(${prefix}_position, ''), ?),
+             ${prefix}_ayah_from = ?,
+             ${prefix}_ayah_to = ?,
+             ${prefix}_grade = ?,
+             ${prefix}_score = ?,
+             ${prefix}_recitation_id = ?,
+             notes = CASE WHEN notes = '' THEN ? ELSE notes END
+       WHERE student_id = ? AND date = ?
+    `).run(
+      rec.amount_text || `${rec.surah_name} (${rec.ayah_from}-${rec.ayah_to})`,
+      rec.surah_number, rec.surah_name, rec.juz_number,
+      rec.position_text || `آية ${rec.ayah_to}`,
+      rec.ayah_from, rec.ayah_to, rec.grade, rec.score, rec.id,
+      rec.notes || '', rec.student_id, rec.date
+    );
+    db.prepare(`UPDATE recitations SET daily_followup_id = (
+      SELECT id FROM daily_followups WHERE student_id = ? AND date = ?
+    ) WHERE id = ?`).run(rec.student_id, rec.date, rec.id);
+  });
+
+
+  db.exec(`
+    UPDATE daily_followups
+       SET points_awarded =
+         (CASE WHEN attendance_status = 'present' THEN 2 ELSE 0 END) +
+         (CASE WHEN hifz_status = 'done' THEN
+            CASE hifz_grade WHEN 'excellent' THEN 15 WHEN 'very_good' THEN 10
+                            WHEN 'good' THEN 6 ELSE 2 END ELSE 0 END) +
+         (CASE WHEN revision_status = 'done' THEN
+            CASE revision_grade WHEN 'excellent' THEN 15 WHEN 'very_good' THEN 10
+                                WHEN 'good' THEN 6 ELSE 2 END ELSE 0 END)
+     WHERE points_awarded = 0;
   `);
   db.prepare(`INSERT OR IGNORE INTO notification_settings (id) VALUES (1)`).run();
 

@@ -3106,3 +3106,97 @@ body.dark-theme .monthly-sheet td { color: #000; }
   .monthly-sheet { background: transparent !important; }
   .monthly-sheet td { background: transparent !important; color: #1b2421 !important; }
 }
+
+/* Full student names: one connected line everywhere. Long names scroll
+   horizontally inside their own box instead of splitting into lines. */
+.student-full-name {
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: bottom;
+  scrollbar-width: thin;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+td .student-full-name, .list-row .student-full-name { max-width: 280px; }
+.daily-student-name { display: block; font-size: 1.05rem; font-weight: 800; color: var(--emerald-900); }
+.hierarchy-student-names { display: grid; gap: 4px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.hierarchy-student-names .student-full-name { font-size: .88rem; color: var(--ink-secondary); }
+/* Monthly report: only keep the student name on one line; no report color,
+   size, table, field or layout rule is changed. */
+.monthly-sheet tbody td:nth-child(2) { white-space: nowrap; }
+.monthly-sheet .best span { white-space: nowrap; }
+
+.hierarchy-filter { align-items: end; }
+.hierarchy-filter label { display: grid; gap: 6px; flex: 1 1 240px; font-weight: 700; color: var(--ink-secondary); }
+.hierarchy-center-card { margin-bottom: 18px; }
+.hierarchy-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.hierarchy-subheader { margin-top: 8px; }
+.hierarchy-circle-card { display: flex; flex-direction: column; gap: 12px; }
+.hierarchy-circle-card h3 { color: var(--emerald-900); font-size: 1.12rem; }
+.hierarchy-circle-card > p { color: var(--ink-secondary); line-height: 1.7; }
+.hierarchy-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.daily-filter label { flex-basis: 190px; }
+.daily-summary { margin-bottom: 16px; }
+.daily-student-list { display: grid; gap: 16px; padding-bottom: 84px; }
+.daily-student-card { display: grid; gap: 16px; overflow: hidden; }
+.daily-student-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+.daily-student-identity { min-width: 0; flex: 1; }
+.daily-student-identity small { display: block; color: var(--ink-muted); margin-top: 3px; }
+.daily-attendance { display: grid; gap: 8px; }
+.daily-toggle-group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.attendance-toggles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.daily-toggle {
+  min-height: 48px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-surface); color: var(--ink-secondary); font: inherit; font-weight: 800;
+  cursor: pointer; padding: 10px 8px;
+}
+.daily-toggle.active { background: var(--emerald-700); border-color: var(--emerald-700); color: #fff; }
+.daily-toggle.active.danger { background: var(--status-danger); border-color: var(--status-danger); }
+.daily-parts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.daily-part { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 14px; min-width: 0; }
+.daily-part legend { font-weight: 800; color: var(--emerald-900); padding-inline: 6px; }
+.daily-plan-target { color: var(--ink-secondary); background: var(--bg-surface-soft); border-radius: var(--radius-sm); padding: 8px 10px; margin: 4px 0 10px; }
+.daily-part-details { margin-top: 12px; }
+.daily-card-actions { display: flex; justify-content: flex-end; }
+.daily-save-bar {
+  position: sticky; bottom: 76px; z-index: 20; display: flex; justify-content: space-between;
+  align-items: center; gap: 12px; padding: 12px; margin-top: -68px;
+  background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+}
+.history-head { display: grid; gap: 8px; margin-bottom: 16px; }
+.history-list { display: grid; gap: 12px; }
+.history-row { border: 1px solid var(--border-subtle); border-radius: var(--radius-md); padding: 14px; }
+.history-row-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.history-row p { color: var(--ink-secondary); line-height: 1.8; margin-top: 6px; }
+.planning-student-targets { display: grid; gap: 10px; margin-top: 12px; }
+.planning-student-target {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, .7fr); gap: 10px;
+  align-items: center; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px;
+}
+.planning-student-target label { display: flex; gap: 8px; align-items: center; min-width: 0; font-weight: 700; }
+.planning-student-target input[type="checkbox"] { width: 22px; height: 22px; accent-color: var(--emerald-700); flex: 0 0 auto; }
+.planning-groups-list { display: grid; gap: 12px; margin-bottom: 18px; }
+.planning-group-row { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+body.dark-theme .daily-toggle,
+body.dark-theme .daily-save-bar { background: var(--bg-surface); color: var(--ink-primary); }
+body.dark-theme .daily-toggle.active { background: var(--emerald-700); color: #fff; }
+@media (max-width: 860px) {
+  .daily-parts { grid-template-columns: 1fr; }
+  .hierarchy-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 560px) {
+  .attendance-toggles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .daily-student-head, .planning-group-row { flex-direction: column; align-items: stretch; }
+  .daily-save-bar { bottom: 70px; }
+  .daily-save-bar span { display: none; }
+  .daily-save-bar .btn { width: 100%; }
+  .planning-student-target { grid-template-columns: 1fr; }
+  td .student-full-name, .list-row .student-full-name { max-width: 210px; }
+}
+
+.students-table { min-width: 1080px; }
+.students-table td:last-child .btn { white-space: nowrap; }

@@ -7,12 +7,20 @@ import {
   REC_TYPE_LABELS,
   icons,
   previewCertificateModal,
+  studentFullName,
 } from '../ui.js';
 
 export async function renderDashboardView(container, ctx) {
   const { user, navigate } = ctx;
   container.innerHTML = `<div class="empty-state">جاري تحميل لوحة المتابعة...</div>`;
-  const data = await api.get('/dashboard');
+  const centers = await api.get('/centers');
+  let centerId = ctx.center_id || '';
+  let circles = centerId ? await api.get(`/circles?center_id=${centerId}`) : await api.get('/circles');
+  let circleId = ctx.circle_id || '';
+  const params = new URLSearchParams();
+  if (centerId) params.set('center_id', centerId);
+  if (circleId) params.set('circle_id', circleId);
+  const data = await api.get(`/dashboard${params.toString() ? `?${params}` : ''}`);
 
   const isTeacher = user.role === 'teacher';
   const isParent = user.role === 'parent';
@@ -120,8 +128,8 @@ export async function renderDashboardView(container, ctx) {
         ${
           isTeacher
             ? `
-            <button type="button" class="btn btn-gold" data-nav="recitation">${icons.bookOpen} تسجيل تسميع</button>
-            <button type="button" class="btn btn-secondary" data-nav="attendance">${icons.checkSquare} رصد الحضور</button>
+            <button type="button" class="btn btn-gold" data-nav="daily">${icons.checkSquare} المتابعة اليومية</button>
+            <button type="button" class="btn btn-secondary" data-nav="centers">${icons.layers} المراكز والحلقات</button>
           `
             : `
             <button type="button" class="btn btn-gold" data-nav="planning">${icons.target} التخطيط</button>
@@ -131,14 +139,28 @@ export async function renderDashboardView(container, ctx) {
       </div>
     </div>
 
+    <div class="filter-bar hierarchy-filter dashboard-filter">
+      <label>المركز
+        <select class="form-control" id="dashboard-center">
+          <option value="">كل المراكز</option>
+          ${centers.map((center) => `<option value="${center.id}" ${Number(centerId) === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+        </select>
+      </label>
+      <label>الحلقة
+        <select class="form-control" id="dashboard-circle">
+          <option value="">كل الحلقات</option>
+          ${circles.map((circle) => `<option value="${circle.id}" data-center="${circle.center_id || ''}" ${Number(circleId) === circle.id ? 'selected' : ''}>${escapeHtml(circle.name)}</option>`).join('')}
+        </select>
+      </label>
+    </div>
     <div class="kpi-grid">${kpiHtml}</div>
 
     <div class="quick-actions" aria-label="الإجراءات السريعة">
       ${
         isTeacher
           ? `
-            <button type="button" data-nav="attendance">${icons.checkSquare}<span><strong>رصد الحضور</strong><small>تسجيل اليوم بسرعة</small></span></button>
-            <button type="button" data-nav="recitation">${icons.bookOpen}<span><strong>تسجيل التسميع</strong><small>حفظ أو مراجعة جديدة</small></span></button>
+            <button type="button" data-nav="daily">${icons.checkSquare}<span><strong>المتابعة اليومية</strong><small>حضور وتسميع ومراجعة الحلقة</small></span></button>
+            <button type="button" data-nav="centers">${icons.layers}<span><strong>المراكز والحلقات</strong><small>الهيكل الإداري والإحصائيات</small></span></button>
             <button type="button" data-nav="planning">${icons.target}<span><strong>التخطيط</strong><small>حفظ ومراجعة ودروس وأنشطة</small></span></button>
             <button type="button" data-nav="executed">${icons.checkSquare}<span><strong>المنفذ</strong><small>ما تم تنفيذه فعليًا</small></span></button>
             <button type="button" data-nav="messages" data-tab="service">${icons.phone}<span><strong>خدمة العملاء</strong><small>التواصل عبر واتساب</small></span></button>
@@ -208,7 +230,7 @@ export async function renderDashboardView(container, ctx) {
                     const g = GRADE_LABELS[r.grade] || { label: r.grade, badge: 'badge-neutral' };
                     return `
                     <tr>
-                      <td><strong>${escapeHtml(r.student_name)}</strong></td>
+                      <td><strong>${studentFullName(r.student_name)}</strong></td>
                       <td><span class="badge ${t.badge}">${t.label}</span></td>
                       <td>${escapeHtml(r.surah_name)} <span style="color:var(--ink-muted)">(${r.ayah_from}-${r.ayah_to})</span></td>
                       <td><span class="badge ${g.badge}">${g.label} • ${r.score}%</span></td>
@@ -267,7 +289,7 @@ export async function renderDashboardView(container, ctx) {
                       <span class="tabular" style="font-size:0.82rem; font-weight:700; color:var(--emerald-700);">${p.progress_percent}%</span>
                     </div>
                     <div style="font-size:0.78rem; color:var(--ink-muted); margin-bottom:6px;">
-                      ${escapeHtml(p.student_name)} • ${escapeHtml(p.daily_target)}
+                      ${studentFullName(p.student_name)} • ${escapeHtml(p.daily_target)}
                     </div>
                     <div class="progress-track">
                       <div class="progress-fill" style="width:${p.progress_percent}%"></div>
@@ -304,7 +326,7 @@ export async function renderDashboardView(container, ctx) {
                 <span style="font-size:0.76rem; color:var(--ink-muted)">${shortDateAr(c.issued_date)}</span>
               </div>
               <div style="font-weight:700; color:var(--emerald-900);">${escapeHtml(c.title)}</div>
-              <div style="font-size:0.86rem; color:var(--ink-secondary);">${escapeHtml(c.student_name)}</div>
+              <div style="font-size:0.86rem; color:var(--ink-secondary);">${studentFullName(c.student_name)}</div>
               <button type="button" class="btn btn-secondary btn-sm mt-auto" data-preview-cert="${c.id}">
                 ${icons.eye} معاينة وطباعة
               </button>
@@ -319,6 +341,17 @@ export async function renderDashboardView(container, ctx) {
     }
   `;
 
+  container.querySelector('#dashboard-center')?.addEventListener('change', (event) => {
+    renderDashboardView(container, { ...ctx, center_id: event.target.value || undefined, circle_id: undefined });
+  });
+  container.querySelector('#dashboard-circle')?.addEventListener('change', (event) => {
+    const option = event.target.selectedOptions[0];
+    renderDashboardView(container, {
+      ...ctx,
+      center_id: option?.dataset.center || centerId || undefined,
+      circle_id: event.target.value || undefined,
+    });
+  });
   container.querySelectorAll('[data-nav]').forEach((el) => {
     el.addEventListener('click', () => navigate(
       el.dataset.nav,
