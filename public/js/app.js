@@ -3,6 +3,8 @@ import { escapeHtml, initials, ROLE_LABELS, icons, showToast } from './ui.js';
 import { renderAuthView } from './views/auth.js';
 import { renderDashboardView } from './views/dashboard.js';
 import { renderCirclesView } from './views/circles.js';
+import { renderCentersView } from './views/centers.js';
+import { renderDailyView } from './views/daily.js';
 import { renderStudentsView } from './views/students.js';
 import { renderAttendanceView } from './views/attendance.js';
 import { renderRecitationView } from './views/recitation.js';
@@ -21,9 +23,11 @@ let routeExtra = {};
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'الرئيسية', icon: 'home', section: 'اليوم' },
+  { id: 'daily', label: 'المتابعة اليومية', icon: 'checkSquare', section: 'اليوم' },
   { id: 'attendance', label: 'الحضور', icon: 'checkSquare', section: 'اليوم' },
   { id: 'recitation', label: 'التسميع والمراجعة', icon: 'bookOpen', section: 'اليوم' },
   { id: 'students', label: 'الطلاب والأبناء', icon: 'users', section: 'الدروس والمتابعة' },
+  { id: 'centers', label: 'المراكز والحلقات', icon: 'layers', section: 'الدروس والمتابعة' },
   { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'الدروس والمتابعة' },
   { id: 'planning', label: 'التخطيط', icon: 'target', section: 'الدروس والمتابعة' },
   { id: 'executed', label: 'المنفذ', icon: 'checkSquare', section: 'الدروس والمتابعة', role: 'teacher' },
@@ -125,8 +129,8 @@ function renderShell() {
       <nav class="bottom-nav">
         ${[
           { id: 'dashboard', label: 'الرئيسية', icon: 'home' },
-          { id: 'recitation', label: 'التسميع', icon: 'bookOpen' },
-          { id: 'attendance', label: 'الحضور', icon: 'checkSquare' },
+          { id: 'daily', label: 'المتابعة', icon: 'checkSquare' },
+          { id: 'centers', label: 'المراكز', icon: 'layers' },
           { id: 'planning', label: 'التخطيط', icon: 'target' },
           { id: 'reports', label: 'التقارير', icon: 'barChart' },
         ]
@@ -243,6 +247,10 @@ async function navigate(route, extra = {}) {
     user: currentUser,
     navigate,
     initialTab: routeExtra.initialTab,
+    center_id: routeExtra.center_id,
+    circle_id: routeExtra.circle_id,
+    student_id: routeExtra.student_id,
+    date: routeExtra.date,
     onUserUpdated: (account) => {
       currentUser = { ...currentUser, ...account };
       const nameEl = document.querySelector('.user-pill-name');
@@ -254,6 +262,12 @@ async function navigate(route, extra = {}) {
     switch (activeRoute) {
       case 'dashboard':
         await renderDashboardView(viewRoot, ctx);
+        break;
+      case 'centers':
+        await renderCentersView(viewRoot, ctx);
+        break;
+      case 'daily':
+        await renderDailyView(viewRoot, ctx);
         break;
       case 'circles':
         await renderCirclesView(viewRoot, ctx);

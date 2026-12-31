@@ -8,6 +8,7 @@ import {
   icons,
   openModal,
   showToast,
+  studentFullName,
 } from '../ui.js';
 import { SURAHS } from '../surahs-data.js';
 
@@ -18,14 +19,14 @@ const SCHEDULE_STATUSES = {
   cancelled: 'ملغي',
 };
 
-function surahOptions(selectedIndex = 0) {
-  return SURAHS.map((s, idx) =>
-    `<option value="${escapeHtml(s.name)}" ${idx === selectedIndex ? 'selected' : ''}>${s.id}. ${escapeHtml(s.name)}</option>`
+function surahOptions(selectedName = '') {
+  return SURAHS.map((s) =>
+    `<option value="${escapeHtml(s.name)}" ${s.name === selectedName ? 'selected' : ''}>${s.id}. ${escapeHtml(s.name)}</option>`
   ).join('');
 }
 
-function studySection(kind, number, title, description, checked) {
-  const end = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+function studySection(kind, number, title, description, checked, existing = null) {
+  const end = existing?.end_date || new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
   return `
     <section class="planning-form-section" data-planning-section="${kind}">
       <label class="planning-section-toggle">
@@ -36,23 +37,23 @@ function studySection(kind, number, title, description, checked) {
       <div class="planning-section-body form-grid">
         <div class="form-group full">
           <label class="form-label">عنوان ${title}</label>
-          <input class="form-control" name="${kind}_title" placeholder="${kind === 'hifz' ? 'مثال: إتمام جزء عمّ' : 'مثال: تثبيت جزء تبارك'}" />
+          <input class="form-control" name="${kind}_title" value="${escapeHtml(existing?.title || '')}" placeholder="${kind === 'hifz' ? 'مثال: إتمام جزء عمّ' : 'مثال: تثبيت جزء تبارك'}" />
         </div>
         <div class="form-group">
-          <label class="form-label">الهدف اليومي</label>
-          <input class="form-control" name="${kind}_daily_target" placeholder="وجه واحد يوميًا" />
+          <label class="form-label">المقدار الافتراضي لكل طالب</label>
+          <input class="form-control" name="${kind}_daily_target" value="${escapeHtml(existing?.daily_target || '')}" placeholder="وجه واحد يوميًا" />
         </div>
         <div class="form-group">
           <label class="form-label">من سورة</label>
-          <select class="form-control" name="${kind}_surah_from">${surahOptions(0)}</select>
+          <select class="form-control" name="${kind}_surah_from">${surahOptions(existing?.surah_from || SURAHS[0].name)}</select>
         </div>
         <div class="form-group">
           <label class="form-label">إلى سورة</label>
-          <select class="form-control" name="${kind}_surah_to">${surahOptions(1)}</select>
+          <select class="form-control" name="${kind}_surah_to">${surahOptions(existing?.surah_to || SURAHS[1].name)}</select>
         </div>
         <div class="form-group">
           <label class="form-label">تاريخ البدء</label>
-          <input class="form-control" type="date" name="${kind}_start_date" value="${todayIso()}" />
+          <input class="form-control" type="date" name="${kind}_start_date" value="${existing?.start_date || todayIso()}" />
         </div>
         <div class="form-group">
           <label class="form-label">تاريخ الإنجاز المتوقع</label>
@@ -60,47 +61,55 @@ function studySection(kind, number, title, description, checked) {
         </div>
         <div class="form-group full">
           <label class="form-label">ملاحظات وإرشادات</label>
-          <textarea class="form-control" name="${kind}_notes" rows="2"></textarea>
+          <textarea class="form-control" name="${kind}_notes" rows="2">${escapeHtml(existing?.notes || '')}</textarea>
+        </div>
+        <div class="form-group full">
+          <label class="form-label">الطلاب والمقدار المطلوب لكل طالب</label>
+          <div class="planning-student-targets" data-student-targets="${kind}"></div>
         </div>
       </div>
     </section>`;
 }
 
-function scheduleSection(kind, number, title, description) {
+function scheduleSection(kind, number, title, description, existing = null) {
   return `
     <section class="planning-form-section" data-planning-section="${kind}">
       <label class="planning-section-toggle">
         <span class="planning-step">${number}</span>
         <span><strong>${title}</strong><small>${description}</small></span>
-        <input type="checkbox" name="${kind}_enabled" />
+        <input type="checkbox" name="${kind}_enabled" ${existing ? 'checked' : ''} />
       </label>
       <div class="planning-section-body form-grid">
         <div class="form-group full">
-          <label class="form-label">${kind === 'lesson' ? 'اسم الدرس' : 'اسم النشاط'}</label>
-          <input class="form-control" name="${kind}_title" />
+          <label class="form-label">${kind === 'lesson' ? 'موضوع الدرس' : 'اسم النشاط'}</label>
+          <input class="form-control" name="${kind}_title" value="${escapeHtml(existing?.title || '')}" />
         </div>
         <div class="form-group">
           <label class="form-label">التاريخ</label>
-          <input class="form-control" type="date" name="${kind}_date" value="${todayIso()}" />
+          <input class="form-control" type="date" name="${kind}_date" value="${existing?.date || todayIso()}" />
         </div>
         <div class="form-group">
           <label class="form-label">المكان</label>
-          <input class="form-control" name="${kind}_place" />
+          <input class="form-control" name="${kind}_place" value="${escapeHtml(existing?.place || '')}" />
         </div>
         <div class="form-group">
           <label class="form-label">العدد المستهدف</label>
-          <input class="form-control" type="number" min="0" step="1" name="${kind}_target_count" />
+          <input class="form-control" type="number" min="0" step="1" name="${kind}_target_count" value="${existing?.target_count ?? ''}" />
         </div>
         <div class="form-group">
           <label class="form-label">حالة التنفيذ</label>
           <select class="form-control" name="${kind}_status">
             ${Object.entries(SCHEDULE_STATUSES).map(([value, label]) =>
-              `<option value="${value}">${label}</option>`).join('')}
+              `<option value="${value}" ${existing?.status === value ? 'selected' : ''}>${label}</option>`).join('')}
           </select>
         </div>
+        <div class="form-group"><label class="form-label">وقت البدء</label><input class="form-control" type="time" name="${kind}_start_time" value="${escapeHtml(existing?.start_time || '')}" /></div>
+        <div class="form-group"><label class="form-label">وقت الانتهاء</label><input class="form-control" type="time" name="${kind}_end_time" value="${escapeHtml(existing?.end_time || '')}" /></div>
+        <div class="form-group full"><label class="form-label">${kind === 'lesson' ? 'أهداف الدرس' : 'أهداف النشاط'}</label><textarea class="form-control" name="${kind}_objectives" rows="2">${escapeHtml(existing?.objectives || '')}</textarea></div>
+        <div class="form-group full"><label class="form-label">${kind === 'lesson' ? 'محتوى الدرس وتفاصيله' : 'تفاصيل النشاط والبرنامج'}</label><textarea class="form-control" name="${kind}_details" rows="2">${escapeHtml(existing?.details || '')}</textarea></div>
         <div class="form-group full">
-          <label class="form-label">المحتوى / ملاحظات</label>
-          <textarea class="form-control" name="${kind}_notes" rows="2"></textarea>
+          <label class="form-label">ملاحظات</label>
+          <textarea class="form-control" name="${kind}_notes" rows="2">${escapeHtml(existing?.notes || '')}</textarea>
         </div>
       </div>
     </section>`;
@@ -109,103 +118,189 @@ function scheduleSection(kind, number, title, description) {
 export async function renderPlanningView(container, ctx) {
   const { user, navigate } = ctx;
   const isTeacher = user.role === 'teacher';
+  const centers = await api.get('/centers');
+  let centerId = ctx.center_id || '';
+  let circleId = ctx.circle_id || '';
+  const planningParams = new URLSearchParams();
+  if (centerId) planningParams.set('center_id', centerId);
+  if (circleId) planningParams.set('circle_id', circleId);
   const [data, students, circles] = await Promise.all([
-    api.get('/planning'),
+    api.get(`/planning${planningParams.toString() ? `?${planningParams}` : ''}`),
     api.get('/students'),
     api.get('/circles'),
   ]);
   let filter = 'all';
 
-  function openUnifiedForm() {
+  function openUnifiedForm(existingGroup = null) {
+    const groupPlans = existingGroup
+      ? data.plans.filter((plan) => plan.planning_group_id === existingGroup.id)
+      : [];
+    const groupSchedule = existingGroup
+      ? data.schedule_plans.filter((plan) => plan.planning_group_id === existingGroup.id)
+      : [];
+    const firstPlan = (type) => groupPlans.find((plan) => plan.type === type) || null;
+    const firstSchedule = (kind) => groupSchedule.find((plan) => plan.kind === kind) || null;
+    const initialCenter = existingGroup?.center_id || centerId || centers[0]?.id || '';
+    const initialCircle = existingGroup?.circle_id || circleId ||
+      circles.find((circle) => circle.center_id === Number(initialCenter))?.id || '';
     openModal({
-      title: 'إنشاء تخطيط جديد',
+      title: existingGroup ? 'تعديل التخطيط' : 'إنشاء تخطيط جديد',
       size: 'lg',
       bodyHtml: `
         <form id="unified-planning-form" class="unified-planning-form">
-          <p class="section-desc">املأ الأقسام المطلوبة بالترتيب ثم احفظها مرة واحدة ضمن خطة واحدة.</p>
+          <p class="section-desc">اختر المركز والحلقة، ثم املأ الحفظ والمراجعة والدروس والأنشطة بالترتيب واحفظها مرة واحدة.</p>
           <div class="form-grid planning-common-fields">
             <div class="form-group">
-              <label class="form-label">الطالب</label>
-              <select class="form-control" name="student_id">
-                <option value="">اختر الطالب</option>
-                ${students.map((s) => `<option value="${s.id}" data-circle="${s.circle_id || ''}">${escapeHtml(s.full_name)}</option>`).join('')}
+              <label class="form-label">المركز</label>
+              <select class="form-control" name="center_id" required>
+                ${centers.map((center) => `<option value="${center.id}" ${center.id === Number(initialCenter) ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
               </select>
             </div>
             <div class="form-group">
               <label class="form-label">الحلقة</label>
-              <select class="form-control" name="circle_id">
-                <option value="">جميع الحلقات / حلقة الطالب</option>
-                ${circles.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('')}
+              <select class="form-control" name="circle_id" required>
+                ${circles.map((circle) => `<option value="${circle.id}" data-center="${circle.center_id || ''}" ${circle.id === Number(initialCircle) ? 'selected' : ''}>${escapeHtml(circle.name)}</option>`).join('')}
               </select>
             </div>
             <div class="form-group full">
               <label class="form-label">عنوان التخطيط العام</label>
-              <input class="form-control" name="title" placeholder="مثال: تخطيط شهر رجب" />
+              <input class="form-control" name="title" value="${escapeHtml(existingGroup?.title || '')}" placeholder="مثال: تخطيط شهر رجب" />
             </div>
           </div>
-          ${studySection('hifz', 1, 'خطة الحفظ', 'المقدار الجديد والهدف اليومي', true)}
-          ${studySection('revision', 2, 'خطة المراجعة', 'التثبيت والمراجعة دون الخروج من النموذج', true)}
-          ${scheduleSection('lesson', 3, 'خطة الدروس', 'الدرس ومحتواه وموعد تنفيذه')}
-          ${scheduleSection('activity', 4, 'خطة الأنشطة', 'النشاط وموعد تنفيذه')}
+          ${studySection('hifz', 1, 'خطة الحفظ', 'اختر الطلاب وحدد مقدار الحفظ لكل طالب', true, firstPlan('hifz'))}
+          ${studySection('revision', 2, 'خطة المراجعة', 'اختر الطلاب وحدد مقدار المراجعة لكل طالب', true, firstPlan('revision'))}
+          ${scheduleSection('lesson', 3, 'خطة الدروس', 'للحلقة كاملة: الموضوع والأهداف والتاريخ', firstSchedule('lesson'))}
+          ${scheduleSection('activity', 4, 'خطة الأنشطة', 'للحلقة كاملة: البرنامج والموعد والتفاصيل', firstSchedule('activity'))}
           <div class="modal-footer planning-form-footer">
             <button type="button" class="btn btn-secondary" id="planning-cancel">إلغاء</button>
-            <button type="submit" class="btn btn-primary">${icons.check} حفظ التخطيط كاملًا</button>
+            <button type="submit" class="btn btn-primary">${icons.check} ${existingGroup ? 'حفظ تعديل التخطيط' : 'حفظ التخطيط كاملًا'}</button>
           </div>
         </form>`,
       onMount: (root, close) => {
         const form = root.querySelector('#unified-planning-form');
+        const centerSelect = form.querySelector('[name="center_id"]');
+        const circleSelect = form.querySelector('[name="circle_id"]');
+        const existingTargets = {
+          hifz: new Map(groupPlans.filter((plan) => plan.type === 'hifz')
+            .map((plan) => [plan.student_id, plan])),
+          revision: new Map(groupPlans.filter((plan) => plan.type === 'revision')
+            .map((plan) => [plan.student_id, plan])),
+        };
+        const renderStudentTargets = () => {
+          const selectedCircle = Number(circleSelect.value);
+          const circleStudents = students.filter((student) => student.circle_id === selectedCircle);
+          ['hifz', 'revision'].forEach((kind) => {
+            const holder = form.querySelector(`[data-student-targets="${kind}"]`);
+            const defaultTarget = form.querySelector(`[name="${kind}_daily_target"]`).value;
+            holder.innerHTML = circleStudents.length ? circleStudents.map((student) => {
+              const existing = existingTargets[kind].get(student.id);
+              const checked = existingGroup ? Boolean(existing) : true;
+              return `
+                <div class="planning-student-target">
+                  <label>
+                    <input type="checkbox" data-target-student="${kind}" value="${student.id}"
+                      data-plan-id="${existing?.id || ''}" ${checked ? 'checked' : ''} />
+                    ${studentFullName(student.full_name)}
+                  </label>
+                  <input class="form-control" data-target-amount="${kind}:${student.id}"
+                    value="${escapeHtml(existing?.daily_target || defaultTarget || '')}"
+                    placeholder="مقدار ${kind === 'hifz' ? 'الحفظ' : 'المراجعة'} لهذا الطالب" />
+                </div>`;
+            }).join('') : '<p class="planning-notes">لا يوجد طلاب في الحلقة المختارة.</p>';
+          });
+          syncSections();
+        };
+        const syncCircles = () => {
+          circleSelect.querySelectorAll('option[data-center]').forEach((option) => {
+            option.hidden = option.dataset.center !== centerSelect.value;
+          });
+          if (circleSelect.selectedOptions[0]?.hidden) {
+            const firstVisible = [...circleSelect.options].find((option) => !option.hidden);
+            circleSelect.value = firstVisible?.value || '';
+          }
+          renderStudentTargets();
+        };
         const syncSections = () => {
           form.querySelectorAll('[data-planning-section]').forEach((section) => {
-            const enabled = section.querySelector('input[type="checkbox"]').checked;
+            const enabled = section.querySelector(':scope > .planning-section-toggle input[type="checkbox"]').checked;
             section.classList.toggle('is-disabled', !enabled);
             section.querySelectorAll('.planning-section-body input, .planning-section-body select, .planning-section-body textarea')
               .forEach((field) => { field.disabled = !enabled; });
           });
         };
-        form.querySelectorAll('input[type="checkbox"]').forEach((box) =>
+        form.querySelectorAll('.planning-section-toggle input[type="checkbox"]').forEach((box) =>
           box.addEventListener('change', syncSections));
-        syncSections();
-        form.querySelector('[name="student_id"]').addEventListener('change', (event) => {
-          const circleId = event.target.selectedOptions[0]?.dataset.circle;
-          if (circleId) form.querySelector('[name="circle_id"]').value = circleId;
+        ['hifz', 'revision'].forEach((kind) => {
+          form.querySelector(`[name="${kind}_daily_target"]`).addEventListener('input', (event) => {
+            form.querySelectorAll(`[data-target-amount^="${kind}:"]`).forEach((input) => {
+              if (!input.dataset.touched) input.value = event.target.value;
+            });
+          });
         });
+        form.addEventListener('input', (event) => {
+          if (event.target.matches('[data-target-amount]')) event.target.dataset.touched = '1';
+        });
+        centerSelect.addEventListener('change', syncCircles);
+        circleSelect.addEventListener('change', renderStudentTargets);
+        syncCircles();
         root.querySelector('#planning-cancel').addEventListener('click', close);
         form.addEventListener('submit', async (event) => {
           event.preventDefault();
           const values = Object.fromEntries(new FormData(form).entries());
-          const study = (kind) => values[`${kind}_enabled`] ? {
-            enabled: true,
-            title: values[`${kind}_title`],
-            daily_target: values[`${kind}_daily_target`],
-            surah_from: values[`${kind}_surah_from`],
-            surah_to: values[`${kind}_surah_to`],
-            start_date: values[`${kind}_start_date`],
-            end_date: values[`${kind}_end_date`],
-            notes: values[`${kind}_notes`],
-          } : null;
+          const study = (kind) => {
+            if (!values[`${kind}_enabled`]) return null;
+            const selected = [...form.querySelectorAll(`[data-target-student="${kind}"]:checked`)];
+            return {
+              enabled: true,
+              title: values[`${kind}_title`],
+              daily_target: values[`${kind}_daily_target`],
+              surah_from: values[`${kind}_surah_from`],
+              surah_to: values[`${kind}_surah_to`],
+              start_date: values[`${kind}_start_date`],
+              end_date: values[`${kind}_end_date`],
+              notes: values[`${kind}_notes`],
+              students: selected.map((checkbox) => ({
+                id: checkbox.dataset.planId ? Number(checkbox.dataset.planId) : undefined,
+                student_id: Number(checkbox.value),
+                daily_target: form.querySelector(
+                  `[data-target-amount="${kind}:${checkbox.value}"]`).value,
+              })),
+            };
+          };
           const schedule = (kind) => values[`${kind}_enabled`] ? {
             enabled: true,
             title: values[`${kind}_title`],
             date: values[`${kind}_date`],
+            start_time: values[`${kind}_start_time`],
+            end_time: values[`${kind}_end_time`],
             place: values[`${kind}_place`],
             target_count: values[`${kind}_target_count`],
             status: values[`${kind}_status`],
+            objectives: values[`${kind}_objectives`],
+            details: values[`${kind}_details`],
             notes: values[`${kind}_notes`],
-            circle_id: values.circle_id || undefined,
+            center_id: Number(values.center_id),
+            circle_id: Number(values.circle_id),
           } : null;
           try {
-            await api.post('/planning', {
+            const payload = {
               title: values.title,
-              student_id: values.student_id || undefined,
-              circle_id: values.circle_id || undefined,
+              center_id: Number(values.center_id),
+              circle_id: Number(values.circle_id),
               hifz: study('hifz'),
               revision: study('revision'),
               lesson: schedule('lesson'),
               activity: schedule('activity'),
-            });
-            showToast('تم حفظ التخطيط كاملًا وإشعار المعنيين مرة واحدة');
+            };
+            if (existingGroup) await api.put(`/planning/${existingGroup.id}`, payload);
+            else await api.post('/planning', payload);
+            showToast(existingGroup
+              ? 'تم حفظ تعديل التخطيط وإشعار المعنيين مرة واحدة'
+              : 'تم حفظ التخطيط كاملًا وإشعار المعنيين مرة واحدة');
             close();
-            renderPlanningView(container, ctx);
+            renderPlanningView(container, {
+              ...ctx, center_id: Number(values.center_id), circle_id: Number(values.circle_id),
+            });
           } catch (error) {
             showToast(error.message, 'error');
           }
@@ -213,6 +308,7 @@ export async function renderPlanningView(container, ctx) {
       },
     });
   }
+
 
   function planCard(plan) {
     const type = PLAN_TYPE_LABELS[plan.type] || { label: plan.type, badge: 'badge-neutral' };
@@ -223,7 +319,7 @@ export async function renderPlanningView(container, ctx) {
           <div>
             <div class="badge-row"><span class="badge ${type.badge}">${type.label}</span><span class="badge ${status.badge}">${status.label}</span></div>
             <h3>${escapeHtml(plan.title)}</h3>
-            <p>${escapeHtml(plan.student_name)}${plan.circle_name ? ` • ${escapeHtml(plan.circle_name)}` : ''}</p>
+            <p>${studentFullName(plan.student_name)}${plan.center_name ? ` • ${escapeHtml(plan.center_name)}` : ''}${plan.circle_name ? ` • ${escapeHtml(plan.circle_name)}` : ''}</p>
             ${plan.planning_title ? `<small>ضمن: ${escapeHtml(plan.planning_title)}</small>` : ''}
           </div>
           ${isTeacher ? `<button type="button" class="icon-btn danger-icon" data-delete-plan="${plan.id}" title="حذف">${icons.trash}</button>` : ''}
@@ -256,7 +352,7 @@ export async function renderPlanningView(container, ctx) {
               <span class="badge ${item.status === 'done' ? 'badge-success' : item.status === 'cancelled' ? 'badge-danger' : 'badge-warning'}">${SCHEDULE_STATUSES[item.status]}</span>
             </div>
             <h3>${escapeHtml(item.title)}</h3>
-            <p>${escapeHtml(item.circle_name || 'جميع الحلقات')}${item.student_name ? ` • ${escapeHtml(item.student_name)}` : ''}</p>
+            <p>${escapeHtml(item.center_name || '')}${item.center_name ? ' • ' : ''}${escapeHtml(item.circle_name || 'جميع الحلقات')}</p>
             ${item.planning_title ? `<small>ضمن: ${escapeHtml(item.planning_title)}</small>` : ''}
           </div>
           ${isTeacher ? `<div class="card-actions">
@@ -265,11 +361,13 @@ export async function renderPlanningView(container, ctx) {
           </div>` : ''}
         </div>
         <div class="planning-meta">
-          <span><strong>الموعد المخطط</strong>${formatDateAr(item.date)}</span>
+          <span><strong>الموعد المخطط</strong>${formatDateAr(item.date)}${item.start_time ? ` • ${escapeHtml(item.start_time)}${item.end_time ? ` - ${escapeHtml(item.end_time)}` : ''}` : ''}</span>
           <span><strong>المكان</strong>${escapeHtml(item.place)}</span>
           <span><strong>المستهدف</strong>${item.target_count ?? '—'}</span>
           <span><strong>المشاركون</strong>${item.participants_count ?? '—'}</span>
         </div>
+        ${item.objectives ? `<p class="planning-notes"><strong>الأهداف:</strong> ${escapeHtml(item.objectives)}</p>` : ''}
+        ${item.details ? `<p class="planning-notes"><strong>التفاصيل:</strong> ${escapeHtml(item.details)}</p>` : ''}
         ${item.notes ? `<p class="planning-notes">${escapeHtml(item.notes)}</p>` : ''}
         ${isTeacher ? `<button type="button" class="btn btn-ghost btn-sm" data-open-executed>متابعة التنفيذ في «المنفذ»</button>` : ''}
       </article>`;
@@ -289,6 +387,32 @@ export async function renderPlanningView(container, ctx) {
         </div>
         ${isTeacher ? `<button type="button" class="btn btn-primary" id="add-planning">${icons.plus} تخطيط جديد</button>` : ''}
       </div>
+      <div class="filter-bar hierarchy-filter">
+        <label>المركز
+          <select class="form-control" id="planning-center-filter">
+            <option value="">كل المراكز</option>
+            ${centers.map((center) => `<option value="${center.id}" ${Number(centerId) === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+          </select>
+        </label>
+        <label>الحلقة
+          <select class="form-control" id="planning-circle-filter">
+            <option value="">كل الحلقات</option>
+            ${circles.map((circle) => `<option value="${circle.id}" data-center="${circle.center_id || ''}" ${Number(circleId) === circle.id ? 'selected' : ''}>${escapeHtml(circle.name)}</option>`).join('')}
+          </select>
+        </label>
+      </div>
+      ${data.groups.length ? `<section class="card planning-groups-list">
+        <div class="card-header"><div><h3 class="card-title">التخطيطات السابقة والحالية</h3>
+        <p class="card-subtitle">ارجع إلى أي تخطيط وعدّله من النموذج الموحد نفسه</p></div></div>
+        ${data.groups.map((group) => `
+          <div class="planning-group-row">
+            <div>
+              <strong>${escapeHtml(group.title)}</strong>
+              <small>${escapeHtml(group.center_name || '')} • ${escapeHtml(group.circle_name || 'جميع الحلقات')} • ${group.student_count || 0} طالب • ${group.plan_count || 0} خطة طالب • ${group.schedule_count || 0} درس/نشاط • المنفذ ${group.executed_count || 0}</small>
+            </div>
+            ${isTeacher ? `<button type="button" class="btn btn-secondary btn-sm" data-edit-group="${group.id}">${icons.edit} تعديل</button>` : ''}
+          </div>`).join('')}
+      </section>` : ''}
       <div class="planning-summary">
         <button type="button" data-filter="hifz"><span>خطط الحفظ</span><strong>${data.summary.hifz}</strong></button>
         <button type="button" data-filter="revision"><span>خطط المراجعة</span><strong>${data.summary.revision}</strong></button>
@@ -326,6 +450,10 @@ export async function renderPlanningView(container, ctx) {
           </select></div>
           <div class="form-group"><label class="form-label">العدد المستهدف</label><input class="form-control" type="number" min="0" name="target_count" value="${item.target_count ?? ''}" /></div>
           <div class="form-group"><label class="form-label">عدد المشاركين</label><input class="form-control" type="number" min="0" name="participants_count" value="${item.participants_count ?? ''}" /></div>
+          <div class="form-group"><label class="form-label">وقت البدء</label><input class="form-control" type="time" name="start_time" value="${escapeHtml(item.start_time || '')}" /></div>
+          <div class="form-group"><label class="form-label">وقت الانتهاء</label><input class="form-control" type="time" name="end_time" value="${escapeHtml(item.end_time || '')}" /></div>
+          <div class="form-group full"><label class="form-label">الأهداف</label><textarea class="form-control" name="objectives">${escapeHtml(item.objectives || '')}</textarea></div>
+          <div class="form-group full"><label class="form-label">التفاصيل / المحتوى</label><textarea class="form-control" name="details">${escapeHtml(item.details || '')}</textarea></div>
           <div class="form-group full"><label class="form-label">ملاحظات / أسباب التعثر</label><textarea class="form-control" name="notes">${escapeHtml(item.notes || '')}</textarea></div>
           <div class="modal-footer form-group full">
             <button type="button" class="btn btn-secondary" id="schedule-cancel">إلغاء</button>
@@ -340,6 +468,8 @@ export async function renderPlanningView(container, ctx) {
             await api.put(`/schedule-plans/${item.id}`, {
               ...Object.fromEntries(new FormData(event.target).entries()),
               kind: item.kind,
+              center_id: circles.find((circle) => circle.id === Number(
+                Object.fromEntries(new FormData(event.target).entries()).circle_id))?.center_id || item.center_id,
               planning_group_id: item.planning_group_id,
             });
             showToast('تم حفظ التعديل');
@@ -352,11 +482,25 @@ export async function renderPlanningView(container, ctx) {
   }
 
   function bind() {
-    container.querySelector('#add-planning')?.addEventListener('click', openUnifiedForm);
+    container.querySelector('#add-planning')?.addEventListener('click', () => openUnifiedForm());
+    container.querySelector('#planning-center-filter')?.addEventListener('change', (event) => {
+      renderPlanningView(container, { ...ctx, center_id: event.target.value || undefined, circle_id: undefined });
+    });
+    container.querySelector('#planning-circle-filter')?.addEventListener('change', (event) => {
+      const option = event.target.selectedOptions[0];
+      renderPlanningView(container, {
+        ...ctx,
+        center_id: option?.dataset.center || centerId || undefined,
+        circle_id: event.target.value || undefined,
+      });
+    });
+    container.querySelectorAll('[data-edit-group]').forEach((button) =>
+      button.addEventListener('click', () =>
+        openUnifiedForm(data.groups.find((group) => group.id === Number(button.dataset.editGroup)))));
     container.querySelectorAll('[data-filter]').forEach((button) =>
       button.addEventListener('click', () => { filter = button.dataset.filter; render(); }));
     container.querySelectorAll('[data-open-executed]').forEach((button) =>
-      button.addEventListener('click', () => navigate('executed')));
+      button.addEventListener('click', () => navigate('executed', { center_id: centerId, circle_id: circleId })));
     container.querySelectorAll('[data-plan-range]').forEach((input) =>
       input.addEventListener('input', () => {
         container.querySelector(`#plan-pct-${input.dataset.planRange}`).textContent = `${input.value}%`;
@@ -398,7 +542,10 @@ export async function renderPlanningView(container, ctx) {
 }
 
 export async function renderExecutedView(container, ctx) {
-  const data = await api.get('/executed');
+  const executedParams = new URLSearchParams();
+  if (ctx.center_id) executedParams.set('center_id', ctx.center_id);
+  if (ctx.circle_id) executedParams.set('circle_id', ctx.circle_id);
+  const data = await api.get(`/executed${executedParams.toString() ? `?${executedParams}` : ''}`);
   let kind = 'all';
   let status = 'all';
   let search = '';
@@ -509,7 +656,7 @@ export async function renderExecutedView(container, ctx) {
   }
 
   function bind() {
-    container.querySelector('#go-planning').addEventListener('click', () => ctx.navigate('planning'));
+    container.querySelector('#go-planning').addEventListener('click', () => ctx.navigate('planning', { center_id: ctx.center_id, circle_id: ctx.circle_id }));
     container.querySelectorAll('[data-status-filter]').forEach((button) =>
       button.addEventListener('click', () => { status = button.dataset.statusFilter; render(); }));
     container.querySelector('#executed-search').addEventListener('input', (event) => {

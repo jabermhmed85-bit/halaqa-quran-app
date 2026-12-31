@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { escapeHtml, formatDateAr, icons, openModal, showToast } from '../ui.js';
+import { escapeHtml, formatDateAr, icons, openModal, showToast, studentFullName } from '../ui.js';
 
 const EXAM_PARTS = [
   ['hifz', 'درجة الحفظ'],
@@ -211,7 +211,7 @@ export async function renderExamsView(container, ctx) {
                               .map(
                                 (res) => `
                               <tr>
-                                <td><strong>${escapeHtml(res.student_name)}</strong></td>
+                                <td><strong>${studentFullName(res.student_name)}</strong></td>
                                 ${EXAM_PARTS.map(([key]) => `<td class="tabular">${res[key] ?? '—'}</td>`).join('')}
                                 <td class="tabular"><strong>${res.score}</strong> / ${res.hifz === null ? ex.max_score : 400}</td>
                                 <td><span class="badge badge-success">${escapeHtml(res.grade)}</span></td>

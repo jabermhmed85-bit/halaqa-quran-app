@@ -10,6 +10,7 @@ import {
   openModal,
   showToast,
   previewCertificateModal,
+  studentFullName,
 } from '../ui.js';
 
 export async function renderReportsView(container, ctx) {
@@ -201,7 +202,7 @@ export async function renderReportsView(container, ctx) {
                     (s, idx) => `
                   <tr>
                     <td class="tabular"><strong>${idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`}</strong></td>
-                    <td><strong>${escapeHtml(s.full_name)}</strong></td>
+                    <td><strong>${studentFullName(s.full_name)}</strong></td>
                     <td>${escapeHtml(s.circle_name || '—')}</td>
                     <td class="tabular">${s.total_juz_memorized} جزء</td>
                     <td class="tabular"><span class="badge badge-emerald">${s.avg_score || 0}%</span></td>
@@ -269,7 +270,7 @@ export async function renderReportsView(container, ctx) {
                       <span style="font-size:0.8rem; color:var(--ink-muted);">${formatDateAr(c.issued_date)}</span>
                     </div>
                     <h3 class="serif-title" style="font-size:1.5rem; color:var(--emerald-900);">${escapeHtml(c.title)}</h3>
-                    <div style="font-weight:700; color:var(--gold-700);">${escapeHtml(c.student_name)}</div>
+                    <div style="font-weight:700; color:var(--gold-700);">${studentFullName(c.student_name)}</div>
                     <p style="font-size:0.88rem; color:var(--ink-secondary); flex:1;">${escapeHtml(c.reason)}</p>
                     <div style="font-size:0.8rem; color:var(--ink-muted);">
                       ${escapeHtml(c.circle_name)} • ${escapeHtml(c.teacher_name)}

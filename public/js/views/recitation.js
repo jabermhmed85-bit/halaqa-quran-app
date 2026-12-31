@@ -8,6 +8,7 @@ import {
   icons,
   openModal,
   showToast,
+  studentFullName,
 } from '../ui.js';
 import { SURAHS } from '../surahs-data.js';
 
@@ -58,7 +59,7 @@ export async function renderRecitationView(container, ctx) {
                 <tr>
                   <td style="font-size:0.84rem; color:var(--ink-muted);">${escapeHtml(formatDateAr(r.date))}</td>
                   <td>
-                    <strong>${escapeHtml(r.student_name)}</strong>
+                    <strong>${studentFullName(r.student_name)}</strong>
                     <div style="font-size:0.75rem; color:var(--ink-muted);">${escapeHtml(r.circle_name || '')}</div>
                   </td>
                   <td><span class="badge ${t.badge}">${t.label}</span></td>

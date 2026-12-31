@@ -77,6 +77,77 @@ function inClause(ids) {
   return { sql: `(${ids.map(() => '?').join(',')})`, params: ids };
 }
 
+
+function getDefaultCenter() {
+  return db.prepare(`SELECT * FROM centers ORDER BY is_default DESC, id ASC LIMIT 1`).get() || null;
+}
+
+function ensureDefaultCenter(userId = null) {
+  let center = getDefaultCenter();
+  if (!center) {
+    const result = db.prepare(
+      `INSERT INTO centers (name, location, description, is_default, created_by)
+       VALUES (?, ?, ?, 1, ?)`
+    ).run('مركز الصحابة لتعليم القرآن الكريم', 'عتق – الجول القبلي، شبوة', '', userId);
+    center = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(Number(result.lastInsertRowid));
+  }
+  return center;
+}
+
+function accessibleCenterIds(user) {
+  if (user.role === 'teacher') {
+    return db.prepare(`SELECT id FROM centers`).all().map((row) => row.id);
+  }
+  const ids = getAccessibleStudentIds(user);
+  if (!ids.length) return [];
+  const { sql, params } = inClause(ids);
+  return db.prepare(
+    `SELECT DISTINCT center_id AS id FROM students
+      WHERE id IN ${sql} AND center_id IS NOT NULL`
+  ).all(...params).map((row) => row.id);
+}
+
+function centerStats(centerId) {
+  return db.prepare(`
+    SELECT
+      (SELECT COUNT(*) FROM circles WHERE center_id = ?) AS circle_count,
+      (SELECT COUNT(*) FROM students WHERE center_id = ?) AS student_count,
+      (SELECT COUNT(*) FROM attendance a JOIN students s ON s.id = a.student_id
+        WHERE s.center_id = ?) AS attendance_records,
+      (SELECT ROUND(100.0 * SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END)
+              / NULLIF(COUNT(*), 0))
+         FROM attendance a JOIN students s ON s.id = a.student_id
+        WHERE s.center_id = ?) AS attendance_rate,
+      (SELECT COUNT(*) FROM recitations r JOIN students s ON s.id = r.student_id
+        WHERE s.center_id = ? AND r.type = 'hifz') AS hifz_count,
+      (SELECT COUNT(*) FROM recitations r JOIN students s ON s.id = r.student_id
+        WHERE s.center_id = ? AND r.type IN ('revision_near','revision_far')) AS revision_count,
+      (SELECT COUNT(*) FROM plans p JOIN students s ON s.id = p.student_id
+        WHERE s.center_id = ? AND p.status = 'active') AS active_plans,
+      (SELECT COUNT(*) FROM schedule_plans WHERE center_id = ? AND kind = 'lesson') AS lesson_plans,
+      (SELECT COUNT(*) FROM schedule_plans WHERE center_id = ? AND kind = 'activity') AS activity_plans,
+      (SELECT COUNT(*) FROM schedule_plans WHERE center_id = ? AND status = 'done') AS executed_count,
+      (SELECT COUNT(*) FROM daily_followups WHERE center_id = ?) AS followup_count
+  `).get(...Array(11).fill(centerId));
+}
+
+function resolveCenterCircle(centerId, circleId) {
+  const circle = circleId
+    ? db.prepare(`SELECT * FROM circles WHERE id = ?`).get(Number(circleId))
+    : null;
+  if (circleId && !circle) return { error: 'الحلقة غير موجودة' };
+  const center = centerId
+    ? db.prepare(`SELECT * FROM centers WHERE id = ?`).get(Number(centerId))
+    : (circle?.center_id
+      ? db.prepare(`SELECT * FROM centers WHERE id = ?`).get(circle.center_id)
+      : getDefaultCenter());
+  if (centerId && !center) return { error: 'المركز غير موجود' };
+  if (circle && center && circle.center_id && Number(circle.center_id) !== Number(center.id)) {
+    return { error: 'الحلقة لا تتبع المركز المختار' };
+  }
+  return { center, circle };
+}
+
 function notifyStudentAndParent(studentId, title, body, category, options = {}) {
   const student = db
     .prepare(`SELECT full_name, user_id, parent_id FROM students WHERE id = ?`)
@@ -503,13 +574,27 @@ router.put('/account/password', requireAuth, (req, res) => {
 
 router.get('/dashboard', requireAuth, (req, res) => {
   const today = getToday();
-  const ids = getAccessibleStudentIds(req.user);
+  let ids = getAccessibleStudentIds(req.user);
+  const dashboardCenterId = req.query.center_id ? Number(req.query.center_id) : null;
+  const dashboardCircleId = req.query.circle_id ? Number(req.query.circle_id) : null;
+  if (dashboardCenterId || dashboardCircleId) {
+    const allowed = inClause(ids);
+    ids = db.prepare(
+      `SELECT id FROM students WHERE id IN ${allowed.sql}
+         ${dashboardCenterId ? 'AND center_id = ?' : ''}
+         ${dashboardCircleId ? 'AND circle_id = ?' : ''}`
+    ).all(...allowed.params, ...(dashboardCenterId ? [dashboardCenterId] : []),
+      ...(dashboardCircleId ? [dashboardCircleId] : [])).map((row) => row.id);
+  }
   const { sql: idsSql, params: idsParams } = inClause(ids);
 
   const studentCount = ids.length;
   const circleCount =
     req.user.role === 'teacher'
-      ? db.prepare(`SELECT COUNT(*) AS cnt FROM circles`).get().cnt
+      ? db.prepare(
+          `SELECT COUNT(*) AS cnt FROM circles
+            WHERE (? IS NULL OR center_id = ?) AND (? IS NULL OR id = ?)`
+        ).get(dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId).cnt
       : db
           .prepare(`SELECT COUNT(DISTINCT circle_id) AS cnt FROM students WHERE id IN ${idsSql} AND circle_id IS NOT NULL`)
           .get(...idsParams).cnt;
@@ -549,10 +634,11 @@ router.get('/dashboard', requireAuth, (req, res) => {
        FROM exams e
        LEFT JOIN circles c ON c.id = e.circle_id
        WHERE e.status = 'scheduled' AND e.exam_date >= ?
+         AND (? IS NULL OR c.center_id = ?) AND (? IS NULL OR e.circle_id = ?)
        ORDER BY e.exam_date ASC
        LIMIT 4`
     )
-    .all(today);
+    .all(today, dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId);
 
   const recentRecitations = db
     .prepare(
@@ -602,13 +688,22 @@ router.get('/dashboard', requireAuth, (req, res) => {
   const planningSummary = req.user.role === 'teacher'
     ? db.prepare(
         `SELECT
-           (SELECT COUNT(*) FROM planning_groups) AS group_count,
-           (SELECT COUNT(*) FROM plans WHERE status = 'active') AS active_plan_count,
-           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'planned') AS planned_count,
-           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'done') AS executed_count,
-           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'postponed') AS postponed_count,
-           (SELECT COUNT(*) FROM schedule_plans) AS schedule_total`
-      ).get()
+           (SELECT COUNT(*) FROM planning_groups
+             WHERE (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)) AS group_count,
+           (SELECT COUNT(*) FROM plans WHERE status = 'active' AND student_id IN ${idsSql}) AS active_plan_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'planned'
+              AND (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)) AS planned_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'done'
+              AND (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)) AS executed_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'postponed'
+              AND (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)) AS postponed_count,
+           (SELECT COUNT(*) FROM schedule_plans
+              WHERE (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)) AS schedule_total`
+      ).get(
+        dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId,
+        ...idsParams,
+        ...Array(4).fill([dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId]).flat()
+      )
     : null;
   const upcomingSchedule = req.user.role === 'teacher'
     ? db.prepare(
@@ -617,14 +712,21 @@ router.get('/dashboard', requireAuth, (req, res) => {
            LEFT JOIN circles c ON c.id = p.circle_id
            LEFT JOIN planning_groups g ON g.id = p.planning_group_id
           WHERE p.status = 'planned' AND p.date >= ?
+            AND (? IS NULL OR p.center_id = ?) AND (? IS NULL OR p.circle_id = ?)
           ORDER BY p.date ASC, p.id ASC LIMIT 5`
-      ).all(today)
+      ).all(today, dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId)
     : [];
   res.json({
     today,
     role: req.user.role,
     planningSummary,
     upcomingSchedule,
+    center_id: dashboardCenterId,
+    circle_id: dashboardCircleId,
+    centers: accessibleCenterIds(req.user).length
+      ? db.prepare(`SELECT id, name FROM centers WHERE id IN (${accessibleCenterIds(req.user).map(() => '?').join(',')})
+                    ORDER BY is_default DESC, id`).all(...accessibleCenterIds(req.user))
+      : [],
     kpis: {
       studentCount,
       circleCount,
@@ -649,31 +751,129 @@ router.get('/dashboard', requireAuth, (req, res) => {
   });
 });
 
+
+// ==========================================
+// CENTERS (المراكز) — المركز ← الحلقة ← الطلاب ← المتابعة اليومية
+// ==========================================
+
+router.get('/centers', requireAuth, (req, res) => {
+  const ids = accessibleCenterIds(req.user);
+  const { sql, params } = inClause(ids);
+  const rows = db.prepare(
+    `SELECT * FROM centers WHERE id IN ${sql} ORDER BY is_default DESC, id ASC`
+  ).all(...params);
+  res.json(rows.map((center) => ({ ...center, stats: centerStats(center.id) })));
+});
+
+router.post('/centers', requireAuth, requireRole('teacher'), (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'اسم المركز مطلوب' });
+  const makeDefault = Boolean(req.body?.is_default) || !getDefaultCenter();
+  db.exec('BEGIN');
+  try {
+    if (makeDefault) db.exec(`UPDATE centers SET is_default = 0`);
+    const result = db.prepare(
+      `INSERT INTO centers (name, location, phone, description, is_default, created_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(name, String(req.body?.location || '').trim(), String(req.body?.phone || '').trim(),
+      String(req.body?.description || '').trim(), makeDefault ? 1 : 0, req.user.id);
+    db.exec('COMMIT');
+    const created = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(Number(result.lastInsertRowid));
+    res.status(201).json({ ...created, stats: centerStats(created.id) });
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+});
+
+router.put('/centers/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'المركز غير موجود' });
+  const name = req.body?.name === undefined ? existing.name : String(req.body.name).trim();
+  if (!name) return res.status(400).json({ error: 'اسم المركز مطلوب' });
+  db.exec('BEGIN');
+  try {
+    if (req.body?.is_default) db.exec(`UPDATE centers SET is_default = 0`);
+    db.prepare(
+      `UPDATE centers SET name = ?, location = ?, phone = ?, description = ?,
+              is_default = ?, updated_at = datetime('now') WHERE id = ?`
+    ).run(
+      name,
+      req.body?.location === undefined ? existing.location : String(req.body.location).trim(),
+      req.body?.phone === undefined ? existing.phone : String(req.body.phone).trim(),
+      req.body?.description === undefined ? existing.description : String(req.body.description).trim(),
+      req.body?.is_default ? 1 : existing.is_default,
+      existing.id
+    );
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  const updated = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(existing.id);
+  res.json({ ...updated, stats: centerStats(updated.id) });
+});
+
+router.get('/centers/:id/stats', requireAuth, (req, res) => {
+  const center = db.prepare(`SELECT * FROM centers WHERE id = ?`).get(req.params.id);
+  if (!center || !accessibleCenterIds(req.user).includes(center.id)) {
+    return res.status(404).json({ error: 'المركز غير موجود' });
+  }
+  const circles = db.prepare(`
+    SELECT c.*, COUNT(DISTINCT s.id) AS student_count,
+      (SELECT ROUND(100.0 * SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END)
+              / NULLIF(COUNT(*),0)) FROM attendance a WHERE a.circle_id = c.id) AS attendance_rate,
+      (SELECT COUNT(*) FROM recitations r WHERE r.circle_id = c.id AND r.type = 'hifz') AS hifz_count,
+      (SELECT COUNT(*) FROM recitations r WHERE r.circle_id = c.id
+        AND r.type IN ('revision_near','revision_far')) AS revision_count,
+      (SELECT COUNT(*) FROM schedule_plans sp WHERE sp.circle_id = c.id AND sp.status = 'done') AS executed_count
+    FROM circles c LEFT JOIN students s ON s.circle_id = c.id
+    WHERE c.center_id = ? GROUP BY c.id ORDER BY c.id
+  `).all(center.id);
+  res.json({ center, stats: centerStats(center.id), circles });
+});
+
 // ==========================================
 // CIRCLES (الحلقات)
 // ==========================================
 
 router.get('/circles', requireAuth, (req, res) => {
+  const centerId = req.query.center_id ? Number(req.query.center_id) : null;
+  const centerIds = accessibleCenterIds(req.user);
+  const { sql: centerSql, params: centerParams } = inClause(centerIds);
   const rows = db
     .prepare(
-      `SELECT c.*, u.name AS teacher_name,
+      `SELECT c.*, u.name AS teacher_name, cen.name AS center_name,
               (SELECT COUNT(*) FROM students s WHERE s.circle_id = c.id) AS student_count,
-              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.circle_id = c.id) AS avg_score
+              (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.circle_id = c.id) AS avg_score,
+              (SELECT ROUND(100.0 * SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END)
+                      / NULLIF(COUNT(*),0)) FROM attendance a WHERE a.circle_id = c.id) AS attendance_rate,
+              (SELECT COUNT(*) FROM recitations r WHERE r.circle_id = c.id AND r.type = 'hifz') AS hifz_count,
+              (SELECT COUNT(*) FROM recitations r WHERE r.circle_id = c.id
+                AND r.type IN ('revision_near','revision_far')) AS revision_count,
+              (SELECT COUNT(*) FROM schedule_plans sp WHERE sp.circle_id = c.id AND sp.status = 'done') AS executed_count,
+              (SELECT COUNT(*) FROM daily_followups d WHERE d.circle_id = c.id) AS followup_count
        FROM circles c
        LEFT JOIN users u ON u.id = c.teacher_id
-       ORDER BY c.id ASC`
+       LEFT JOIN centers cen ON cen.id = c.center_id
+       WHERE (c.center_id IS NULL OR c.center_id IN ${centerSql})
+         AND (? IS NULL OR c.center_id = ?)
+       ORDER BY cen.is_default DESC, c.center_id ASC, c.id ASC`
     )
-    .all();
+    .all(...centerParams, centerId, centerId);
   res.json(rows);
 });
 
 router.post('/circles', requireAuth, requireRole('teacher'), (req, res) => {
-  const { name, level, schedule_days, schedule_time, room, description } = req.body || {};
+  const { name, level, schedule_days, schedule_time, room, description, center_id } = req.body || {};
   if (!name) return res.status(400).json({ error: 'اسم الحلقة مطلوب' });
+  const resolved = resolveCenterCircle(center_id, null);
+  if (resolved.error) return res.status(400).json({ error: resolved.error });
+  const center = resolved.center || ensureDefaultCenter(req.user.id);
   const result = db
     .prepare(
-      `INSERT INTO circles (name, level, teacher_id, schedule_days, schedule_time, room, description)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO circles (name, level, teacher_id, schedule_days, schedule_time, room, description, center_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       String(name).trim(),
@@ -682,19 +882,25 @@ router.post('/circles', requireAuth, requireRole('teacher'), (req, res) => {
       schedule_days || 'الأحد، الثلاثاء، الخميس',
       schedule_time || 'بعد العصر',
       room || 'القاعة الرئيسية',
-      description || ''
+      description || '',
+      center.id
     );
-  const created = db.prepare(`SELECT * FROM circles WHERE id = ?`).get(Number(result.lastInsertRowid));
+  const created = db.prepare(`SELECT c.*, cen.name AS center_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id WHERE c.id = ?`).get(Number(result.lastInsertRowid));
   res.status(201).json(created);
 });
 
 router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
-  const { name, level, schedule_days, schedule_time, room, description } = req.body || {};
+  const { name, level, schedule_days, schedule_time, room, description, center_id } = req.body || {};
   const existing = db.prepare(`SELECT * FROM circles WHERE id = ?`).get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'الحلقة غير موجودة' });
+  const resolved = resolveCenterCircle(center_id ?? existing.center_id, null);
+  if (resolved.error) return res.status(400).json({ error: resolved.error });
+  const center = resolved.center || ensureDefaultCenter(req.user.id);
+  db.exec('BEGIN');
+  try {
   db.prepare(
     `UPDATE circles
-     SET name = ?, level = ?, schedule_days = ?, schedule_time = ?, room = ?, description = ?
+     SET name = ?, level = ?, schedule_days = ?, schedule_time = ?, room = ?, description = ?, center_id = ?
      WHERE id = ?`
   ).run(
     name ?? existing.name,
@@ -703,9 +909,20 @@ router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
     schedule_time ?? existing.schedule_time,
     room ?? existing.room,
     description ?? existing.description,
+    center.id,
     req.params.id
   );
-  res.json(db.prepare(`SELECT * FROM circles WHERE id = ?`).get(req.params.id));
+  // Keep dependent records in the same center without changing their history.
+  db.prepare(`UPDATE students SET center_id = ? WHERE circle_id = ?`).run(center.id, existing.id);
+  db.prepare(`UPDATE planning_groups SET center_id = ? WHERE circle_id = ?`).run(center.id, existing.id);
+  db.prepare(`UPDATE schedule_plans SET center_id = ? WHERE circle_id = ?`).run(center.id, existing.id);
+  db.prepare(`UPDATE daily_followups SET center_id = ? WHERE circle_id = ?`).run(center.id, existing.id);
+  db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  res.json(db.prepare(`SELECT c.*, cen.name AS center_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id WHERE c.id = ?`).get(req.params.id));
 });
 
 router.delete('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -778,13 +995,17 @@ router.get('/contacts', requireAuth, (req, res) => {
 router.get('/students', requireAuth, (req, res) => {
   const ids = getAccessibleStudentIds(req.user);
   const { sql: idsSql, params: idsParams } = inClause(ids);
-  const { circle_id, level, q } = req.query;
+  const { circle_id, center_id, level, q } = req.query;
 
   let where = `s.id IN ${idsSql}`;
   const params = [...idsParams];
   if (circle_id) {
     where += ` AND s.circle_id = ?`;
     params.push(Number(circle_id));
+  }
+  if (center_id) {
+    where += ` AND s.center_id = ?`;
+    params.push(Number(center_id));
   }
   if (level) {
     where += ` AND s.level = ?`;
@@ -798,13 +1019,14 @@ router.get('/students', requireAuth, (req, res) => {
 
   const rows = db
     .prepare(
-      `SELECT s.*, c.name AS circle_name, u.name AS parent_account_name,
+      `SELECT s.*, c.name AS circle_name, cen.name AS center_name, u.name AS parent_account_name,
               (SELECT COUNT(*) FROM recitations r WHERE r.student_id = s.id) AS recitation_count,
               (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.student_id = s.id) AS avg_score,
               (SELECT COUNT(*) FROM attendance a WHERE a.student_id = s.id AND a.status IN ('present', 'late')) AS attended_days,
               (SELECT COUNT(*) FROM attendance a WHERE a.student_id = s.id) AS total_days
        FROM students s
        LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
        LEFT JOIN users u ON u.id = s.parent_id
        WHERE ${where}
        ORDER BY s.points DESC, s.full_name ASC`
@@ -822,9 +1044,10 @@ router.get('/students/:id', requireAuth, (req, res) => {
   }
   const student = db
     .prepare(
-      `SELECT s.*, c.name AS circle_name, c.schedule_days, c.schedule_time
+      `SELECT s.*, c.name AS circle_name, cen.name AS center_name, c.schedule_days, c.schedule_time
        FROM students s
        LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
        WHERE s.id = ?`
     )
     .get(studentId);
@@ -861,6 +1084,7 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
     age,
     level,
     circle_id,
+    center_id,
     parent_id,
     user_id,
     guardian_name,
@@ -871,18 +1095,22 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
     notes,
   } = req.body || {};
   if (!full_name) return res.status(400).json({ error: 'اسم الطالب مطلوب' });
+  const resolved = resolveCenterCircle(center_id, circle_id);
+  if (resolved.error) return res.status(400).json({ error: resolved.error });
+  const center = resolved.center || ensureDefaultCenter(req.user.id);
   const result = db
     .prepare(
       `INSERT INTO students (
-        full_name, age, level, circle_id, parent_id, user_id, guardian_name, guardian_phone,
+        full_name, age, level, circle_id, center_id, parent_id, user_id, guardian_name, guardian_phone,
         total_juz_memorized, current_surah, current_ayah, notes, joined_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
       String(full_name).trim(),
       Number(age) || 12,
       level || 'مبتدئ',
       circle_id ? Number(circle_id) : null,
+      center.id,
       parent_id ? Number(parent_id) : null,
       user_id ? Number(user_id) : null,
       guardian_name || '',
@@ -894,7 +1122,7 @@ router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
       getToday()
     );
   const created = db
-    .prepare(`SELECT s.*, c.name AS circle_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id WHERE s.id = ?`)
+    .prepare(`SELECT s.*, c.name AS circle_name, cen.name AS center_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id LEFT JOIN centers cen ON cen.id = s.center_id WHERE s.id = ?`)
     .get(Number(result.lastInsertRowid));
   res.status(201).json(created);
 });
@@ -903,9 +1131,13 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
   const existing = db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'الطالب غير موجود' });
   const b = req.body || {};
+  const nextCircleId = b.circle_id !== undefined ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id;
+  const resolved = resolveCenterCircle(b.center_id ?? existing.center_id, nextCircleId);
+  if (resolved.error) return res.status(400).json({ error: resolved.error });
+  const center = resolved.center || ensureDefaultCenter(req.user.id);
   db.prepare(
     `UPDATE students
-     SET full_name = ?, age = ?, level = ?, circle_id = ?, parent_id = ?, user_id = ?,
+     SET full_name = ?, age = ?, level = ?, circle_id = ?, center_id = ?, parent_id = ?, user_id = ?,
          guardian_name = ?, guardian_phone = ?, total_juz_memorized = ?,
          current_surah = ?, current_ayah = ?, points = ?, notes = ?
      WHERE id = ?`
@@ -913,7 +1145,8 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
     b.full_name ?? existing.full_name,
     b.age !== undefined ? Number(b.age) : existing.age,
     b.level ?? existing.level,
-    b.circle_id !== undefined ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id,
+    nextCircleId,
+    center.id,
     b.parent_id !== undefined ? (b.parent_id ? Number(b.parent_id) : null) : existing.parent_id,
     b.user_id !== undefined ? (b.user_id ? Number(b.user_id) : null) : existing.user_id,
     b.guardian_name ?? existing.guardian_name,
@@ -925,7 +1158,7 @@ router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
     b.notes ?? existing.notes,
     req.params.id
   );
-  res.json(db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id));
+  res.json(db.prepare(`SELECT s.*, c.name AS circle_name, cen.name AS center_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id LEFT JOIN centers cen ON cen.id = s.center_id WHERE s.id = ?`).get(req.params.id));
 });
 
 router.delete('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -1035,6 +1268,69 @@ router.post('/followups', requireAuth, requireRole('teacher'), (req, res) => {
     throw error;
   }
 
+
+  // Keep the legacy one-student follow-up in the same daily history.
+  const legacyPoints =
+    (attendanceStatus === 'present' ? 2 : 0) +
+    (hifzPart.status === 'done' ? { excellent: 15, very_good: 10, good: 6, needs_review: 2 }[hifzPart.grade] : 0) +
+    (revisionPart.status === 'done' ? { excellent: 15, very_good: 10, good: 6, needs_review: 2 }[revisionPart.grade] : 0);
+  const legacyPartValues = (part, recitationId) => [
+    part.status || null,
+    part.status === 'done' ? `${part.surah_name} (${part.ayah_from}-${part.ayah_to})` : '',
+    part.surah_number || null, part.surah_name, null,
+    part.status === 'done' ? `آية ${part.ayah_to}` : '',
+    part.ayah_from, part.ayah_to,
+    part.status === 'done' ? part.grade : null,
+    part.status === 'done' ? part.score : null,
+    recitationId || null,
+  ];
+  db.prepare(
+    `INSERT INTO daily_followups (
+       student_id, circle_id, center_id, date, attendance_status, attendance_note,
+       hifz_status, hifz_amount, hifz_surah_number, hifz_surah_name, hifz_juz,
+       hifz_position, hifz_ayah_from, hifz_ayah_to, hifz_grade, hifz_score,
+       hifz_recitation_id,
+       revision_status, revision_amount, revision_surah_number, revision_surah_name,
+       revision_juz, revision_position, revision_ayah_from, revision_ayah_to,
+       revision_grade, revision_score, revision_recitation_id,
+       notes, points_awarded, recorded_by, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(student_id, date) DO UPDATE SET
+       circle_id = excluded.circle_id, center_id = excluded.center_id,
+       attendance_status = excluded.attendance_status,
+       attendance_note = excluded.attendance_note,
+       hifz_status = excluded.hifz_status, hifz_amount = excluded.hifz_amount,
+       hifz_surah_number = excluded.hifz_surah_number,
+       hifz_surah_name = excluded.hifz_surah_name, hifz_juz = excluded.hifz_juz,
+       hifz_position = excluded.hifz_position,
+       hifz_ayah_from = excluded.hifz_ayah_from, hifz_ayah_to = excluded.hifz_ayah_to,
+       hifz_grade = excluded.hifz_grade, hifz_score = excluded.hifz_score,
+       hifz_recitation_id = excluded.hifz_recitation_id,
+       revision_status = excluded.revision_status,
+       revision_amount = excluded.revision_amount,
+       revision_surah_number = excluded.revision_surah_number,
+       revision_surah_name = excluded.revision_surah_name,
+       revision_juz = excluded.revision_juz,
+       revision_position = excluded.revision_position,
+       revision_ayah_from = excluded.revision_ayah_from,
+       revision_ayah_to = excluded.revision_ayah_to,
+       revision_grade = excluded.revision_grade,
+       revision_score = excluded.revision_score,
+       revision_recitation_id = excluded.revision_recitation_id,
+       notes = excluded.notes, points_awarded = excluded.points_awarded,
+       recorded_by = excluded.recorded_by, updated_at = datetime('now')`
+  ).run(
+    studentId, student.circle_id, student.center_id, date,
+    attendanceStatus || null, attendanceNote,
+    ...legacyPartValues(hifzPart, hifzPart.status === 'done' ? createdRecitationIds[0] : null),
+    ...legacyPartValues(revisionPart,
+      revisionPart.status === 'done'
+        ? createdRecitationIds[hifzPart.status === 'done' ? 1 : 0]
+        : null),
+    [hifzPart.notes, revisionPart.notes, payload.notes].filter(Boolean).join(' '),
+    legacyPoints, req.user.id
+  );
+
   const amount = (part) => part.surah_name ? `${part.surah_name} (${part.ayah_from}-${part.ayah_to})` : '—';
   const lines = [];
   if (attendanceStatus) lines.push(`- الحضور: ${statusLabels[attendanceStatus]}${attendanceNote ? ` (${attendanceNote})` : ''}.`);
@@ -1089,6 +1385,501 @@ router.post('/followups', requireAuth, requireRole('teacher'), (req, res) => {
   ).run(idempotencyKey, studentId, date, payloadHash, JSON.stringify(result), req.user.id);
   res.status(201).json(result);
 });
+
+
+// ==========================================
+// DAILY FOLLOW-UP (المتابعة اليومية داخل الحلقة + السجل السابق)
+// ==========================================
+
+const DAILY_ATTENDANCE_LABELS = {
+  present: 'حاضر', absent: 'غائب', late: 'متأخر', excused: 'مستأذن',
+};
+const DAILY_GRADE_LABELS = {
+  excellent: 'ممتاز', very_good: 'جيد جداً', good: 'جيد', needs_review: 'يحتاج إعادة',
+};
+const DAILY_GRADE_POINTS = { excellent: 15, very_good: 10, good: 6, needs_review: 2 };
+
+function normalizeDailyPart(part = {}) {
+  const status = part.status || '';
+  return {
+    status,
+    amount: String(part.amount || '').trim(),
+    surah_number: part.surah_number ? Number(part.surah_number) : null,
+    surah_name: String(part.surah_name || '').trim(),
+    juz: part.juz ? Number(part.juz) : null,
+    position: String(part.position || '').trim(),
+    ayah_from: part.ayah_from ? Number(part.ayah_from) : null,
+    ayah_to: part.ayah_to ? Number(part.ayah_to) : null,
+    grade: DAILY_GRADE_LABELS[part.grade] ? part.grade : 'excellent',
+    score: part.score === undefined || part.score === ''
+      ? 95 : Math.min(100, Math.max(0, Number(part.score) || 0)),
+  };
+}
+
+function dailyPartFromRow(row, prefix) {
+  if (!row) return normalizeDailyPart();
+  return normalizeDailyPart({
+    status: row[`${prefix}_status`] || '',
+    amount: row[`${prefix}_amount`] || '',
+    surah_number: row[`${prefix}_surah_number`],
+    surah_name: row[`${prefix}_surah_name`] || '',
+    juz: row[`${prefix}_juz`],
+    position: row[`${prefix}_position`] || '',
+    ayah_from: row[`${prefix}_ayah_from`],
+    ayah_to: row[`${prefix}_ayah_to`],
+    grade: row[`${prefix}_grade`] || 'excellent',
+    score: row[`${prefix}_score`] ?? 95,
+  });
+}
+
+function validateDailyPart(part, label) {
+  if (!['', 'done', 'not_done'].includes(part.status)) return `حالة ${label} غير صحيحة`;
+  if (part.status === 'done' &&
+      (!part.surah_name || !part.ayah_from || !part.ayah_to || part.ayah_to < part.ayah_from)) {
+    return `أدخل سورة ونطاق آيات ${label} المنجز`;
+  }
+  if (part.juz !== null && (!Number.isInteger(part.juz) || part.juz < 1 || part.juz > 30)) {
+    return `رقم جزء ${label} غير صحيح`;
+  }
+  return '';
+}
+
+function saveDailyFollowup(input, user, options = {}) {
+  const studentId = Number(input.student_id);
+  const date = String(input.date || getToday());
+  const student = db.prepare(
+    `SELECT s.*, c.name AS circle_name, cen.name AS center_name
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
+      WHERE s.id = ?`
+  ).get(studentId);
+  if (!student) return { error: 'الطالب غير موجود', status: 404 };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'التاريخ غير صحيح', status: 400 };
+  const circleId = input.circle_id ? Number(input.circle_id) : student.circle_id;
+  if (circleId && Number(student.circle_id) !== Number(circleId)) {
+    return { error: 'الطالب لا يتبع الحلقة المختارة', status: 400 };
+  }
+  const resolved = resolveCenterCircle(input.center_id || student.center_id, circleId);
+  if (resolved.error) return { error: resolved.error, status: 400 };
+  const centerId = resolved.center?.id || student.center_id || ensureDefaultCenter(user.id).id;
+  const attendanceStatus = input.attendance_status || input.attendance?.status || '';
+  if (attendanceStatus && !DAILY_ATTENDANCE_LABELS[attendanceStatus]) {
+    return { error: 'حالة الحضور غير صحيحة', status: 400 };
+  }
+  const hifz = normalizeDailyPart(input.hifz || {});
+  const revision = normalizeDailyPart(input.revision || {});
+  const partError = validateDailyPart(hifz, 'الحفظ') || validateDailyPart(revision, 'المراجعة');
+  if (partError) return { error: partError, status: 400 };
+  const record = {
+    student_id: studentId,
+    circle_id: circleId || null,
+    center_id: centerId,
+    date,
+    attendance_status: attendanceStatus || null,
+    attendance_note: String(input.attendance_note || input.attendance?.note || '').trim(),
+    absence_reason: String(input.absence_reason || input.reason || '').trim(),
+    hifz,
+    revision,
+    notes: String(input.notes || '').trim(),
+  };
+  if (!record.attendance_status && !hifz.status && !revision.status && !record.notes) {
+    return { error: 'لا توجد متابعة لحفظها', status: 400 };
+  }
+  const existing = db.prepare(
+    `SELECT * FROM daily_followups WHERE student_id = ? AND date = ?`
+  ).get(studentId, date);
+  const comparable = (row) => row ? {
+    attendance_status: row.attendance_status || null,
+    attendance_note: row.attendance_note || '',
+    absence_reason: row.absence_reason || '',
+    hifz: dailyPartFromRow(row, 'hifz'),
+    revision: dailyPartFromRow(row, 'revision'),
+    notes: row.notes || '',
+  } : null;
+  const nextComparable = {
+    attendance_status: record.attendance_status,
+    attendance_note: record.attendance_note,
+    absence_reason: record.absence_reason,
+    hifz,
+    revision,
+    notes: record.notes,
+  };
+  const changed = !existing || hashPayload(comparable(existing)) !== hashPayload(nextComparable);
+  if (!changed) return { ok: true, duplicate: true, changed: false, followup: existing };
+
+  const pointsAwarded =
+    (attendanceStatus === 'present' ? 2 : 0) +
+    (hifz.status === 'done' ? DAILY_GRADE_POINTS[hifz.grade] : 0) +
+    (revision.status === 'done' ? DAILY_GRADE_POINTS[revision.grade] : 0);
+  let followupId = existing?.id;
+  const recitationIds = {
+    hifz: existing?.hifz_recitation_id || null,
+    revision: existing?.revision_recitation_id || null,
+  };
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!existing) {
+      const result = db.prepare(
+        `INSERT INTO daily_followups (student_id, circle_id, center_id, date, recorded_by)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(studentId, record.circle_id, centerId, date, user.id);
+      followupId = Number(result.lastInsertRowid);
+    }
+
+    if (attendanceStatus && record.circle_id) {
+      db.prepare(
+        `INSERT INTO attendance (circle_id, student_id, date, status, note, reason, recorded_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(student_id, date) DO UPDATE SET
+           circle_id = excluded.circle_id, status = excluded.status,
+           note = excluded.note, reason = excluded.reason,
+           recorded_by = excluded.recorded_by`
+      ).run(record.circle_id, studentId, date, attendanceStatus,
+        record.attendance_note, record.absence_reason, user.id);
+    } else if (!attendanceStatus && existing?.attendance_status) {
+      db.prepare(`DELETE FROM attendance WHERE student_id = ? AND date = ?`).run(studentId, date);
+    }
+
+    const syncRecitation = (part, prefix, type) => {
+      if (part.status !== 'done') {
+        if (recitationIds[prefix]) {
+          db.prepare(`DELETE FROM recitations WHERE id = ?`).run(recitationIds[prefix]);
+          recitationIds[prefix] = null;
+        }
+        return;
+      }
+      const amount = part.amount || `${part.surah_name} (${part.ayah_from}-${part.ayah_to})`;
+      const position = part.position || `آية ${part.ayah_to}`;
+      if (recitationIds[prefix]) {
+        db.prepare(
+          `UPDATE recitations
+              SET circle_id = ?, date = ?, type = ?, surah_number = ?, surah_name = ?,
+                  ayah_from = ?, ayah_to = ?, grade = ?, score = ?, notes = ?,
+                  amount_text = ?, juz_number = ?, position_text = ?,
+                  daily_followup_id = ?, recorded_by = ?
+            WHERE id = ?`
+        ).run(record.circle_id, date, type, part.surah_number || 1, part.surah_name,
+          part.ayah_from, part.ayah_to, part.grade, part.score, record.notes,
+          amount, part.juz, position, followupId, user.id, recitationIds[prefix]);
+      } else {
+        const result = db.prepare(
+          `INSERT INTO recitations
+            (student_id, circle_id, date, type, surah_number, surah_name, ayah_from, ayah_to,
+             grade, score, mistakes_count, hesitations_count, notes, recorded_by,
+             amount_text, juz_number, position_text, daily_followup_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)`
+        ).run(studentId, record.circle_id, date, type, part.surah_number || 1,
+          part.surah_name, part.ayah_from, part.ayah_to, part.grade, part.score,
+          record.notes, user.id, amount, part.juz, position, followupId);
+        recitationIds[prefix] = Number(result.lastInsertRowid);
+      }
+    };
+    syncRecitation(hifz, 'hifz', 'hifz');
+    syncRecitation(revision, 'revision', input.revision?.type === 'revision_far'
+      ? 'revision_far' : 'revision_near');
+
+    const partValues = (part, prefix) => [
+      part.status || null,
+      part.status === 'done' ? (part.amount || `${part.surah_name} (${part.ayah_from}-${part.ayah_to})`) : part.amount,
+      part.surah_number, part.surah_name, part.juz,
+      part.status === 'done' ? (part.position || `آية ${part.ayah_to}`) : part.position,
+      part.ayah_from, part.ayah_to,
+      part.status === 'done' ? part.grade : null,
+      part.status === 'done' ? part.score : null,
+      recitationIds[prefix],
+    ];
+    db.prepare(
+      `UPDATE daily_followups SET
+         circle_id = ?, center_id = ?, attendance_status = ?, attendance_note = ?,
+         absence_reason = ?,
+         hifz_status = ?, hifz_amount = ?, hifz_surah_number = ?, hifz_surah_name = ?,
+         hifz_juz = ?, hifz_position = ?, hifz_ayah_from = ?, hifz_ayah_to = ?,
+         hifz_grade = ?, hifz_score = ?, hifz_recitation_id = ?,
+         revision_status = ?, revision_amount = ?, revision_surah_number = ?,
+         revision_surah_name = ?, revision_juz = ?, revision_position = ?,
+         revision_ayah_from = ?, revision_ayah_to = ?, revision_grade = ?,
+         revision_score = ?, revision_recitation_id = ?,
+         notes = ?, points_awarded = ?, recorded_by = ?, updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      record.circle_id, centerId, record.attendance_status, record.attendance_note,
+      record.absence_reason,
+      ...partValues(hifz, 'hifz'),
+      ...partValues(revision, 'revision'),
+      record.notes, pointsAwarded, user.id, followupId
+    );
+
+    const pointsDelta = pointsAwarded - Number(existing?.points_awarded || 0);
+    if (pointsDelta) {
+      db.prepare(`UPDATE students SET points = MAX(0, points + ?) WHERE id = ?`)
+        .run(pointsDelta, studentId);
+    }
+    if (hifz.status === 'done') {
+      const later = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM daily_followups
+          WHERE student_id = ? AND date > ? AND hifz_status = 'done'`
+      ).get(studentId, date).cnt;
+      if (!later) {
+        db.prepare(`UPDATE students SET current_surah = ?, current_ayah = ? WHERE id = ?`)
+          .run(hifz.surah_name, hifz.ayah_to, studentId);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+
+  const followup = db.prepare(`SELECT * FROM daily_followups WHERE id = ?`).get(followupId);
+  if (options.notify !== false) {
+    const amount = (part) => part.amount ||
+      (part.surah_name ? `${part.surah_name} (${part.ayah_from}-${part.ayah_to})` : '—');
+    const lines = [];
+    if (attendanceStatus) {
+      lines.push(`- الحضور: ${DAILY_ATTENDANCE_LABELS[attendanceStatus]}` +
+        `${record.absence_reason ? ` (${record.absence_reason})` : ''}` +
+        `${record.attendance_note ? ` — ${record.attendance_note}` : ''}.`);
+    }
+    if (hifz.status) {
+      lines.push(hifz.status === 'done'
+        ? `- التسميع: سمّع.\n- الحفظ الجديد: ${amount(hifz)}${hifz.juz ? `، الجزء ${hifz.juz}` : ''}، الموضع: ${hifz.position || `آية ${hifz.ayah_to}`}.\n- تقييم التسميع: ${DAILY_GRADE_LABELS[hifz.grade]} (${hifz.score}%).`
+        : '- التسميع: لم يسمّع.');
+    }
+    if (revision.status) {
+      lines.push(revision.status === 'done'
+        ? `- المراجعة: راجع.\n- مقدار المراجعة: ${amount(revision)}${revision.juz ? `، الجزء ${revision.juz}` : ''}.`
+        : '- المراجعة: لم يراجع.');
+    }
+    if (record.notes) lines.push(`- ملاحظات المعلم: ${record.notes}`);
+    lines.push(`- المركز: ${student.center_name || '—'}.`);
+    lines.push(`- الحلقة: ${student.circle_name || '—'}.`);
+    lines.push(`- التاريخ: ${date}.`);
+    const version = hashPayload(nextComparable).slice(0, 16);
+    const dedupeKey = `daily-followup:${studentId}:${date}:${version}`;
+    notifyParent(
+      studentId,
+      existing ? `تصحيح متابعة ${student.full_name}` : `متابعة ${student.full_name} اليوم`,
+      `السلام عليكم ورحمة الله وبركاته.\n\nولي أمر الطالب: ${student.full_name}\n\n${existing ? 'تم تصحيح متابعة ابنكم:' : 'تم تسجيل متابعة ابنكم اليوم:'}\n${lines.join('\n')}\n\nنسأل الله له التوفيق والنجاح.`,
+      'followup',
+      { dedupeKey: `${dedupeKey}:parent`, eventType: existing ? 'followup_correction' : 'followup',
+        isCorrection: Boolean(existing), notifyGuardianWithoutAccount: true }
+    );
+    notifyStudent(
+      studentId,
+      existing ? 'تصحيح متابعتك اليوم' : 'متابعتك اليوم',
+      `السلام عليكم ورحمة الله وبركاته.\n${lines.join('\n')}\nنسأل الله لك التوفيق والنجاح.`,
+      'followup',
+      { dedupeKey: `${dedupeKey}:student`, eventType: existing ? 'followup_correction' : 'followup',
+        isCorrection: Boolean(existing) }
+    );
+    if (attendanceStatus === 'absent') {
+      const threshold = getNotificationSettings().repeated_absence_threshold;
+      const absences = db.prepare(
+        `SELECT COUNT(*) AS cnt FROM attendance
+          WHERE student_id = ? AND status = 'absent' AND date >= date(?, '-30 days')`
+      ).get(studentId, date).cnt;
+      if (absences >= threshold) {
+        notifyAdministration('غياب متكرر يحتاج متابعة',
+          `سجل الطالب ${student.full_name} ${absences} غيابات خلال آخر 30 يوماً في حلقة ${student.circle_name || '—'}.`,
+          { dedupeKey: `repeated-absence:${studentId}:${date}:${absences}`,
+            eventType: 'repeated_absence', studentId, excludeUserId: user.id });
+      }
+    }
+  }
+  return { ok: true, changed: true, correction: Boolean(existing), followup };
+}
+
+function dailyFollowupPayload(row) {
+  if (!row) return null;
+  return {
+    ...row,
+    hifz: dailyPartFromRow(row, 'hifz'),
+    revision: dailyPartFromRow(row, 'revision'),
+  };
+}
+
+router.get('/daily-followup', requireAuth, (req, res) => {
+  const date = String(req.query.date || getToday());
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'التاريخ غير صحيح' });
+  const circleId = req.query.circle_id ? Number(req.query.circle_id) : null;
+  const centerId = req.query.center_id ? Number(req.query.center_id) : null;
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const students = db.prepare(
+    `SELECT s.*, c.name AS circle_name, cen.name AS center_name,
+            d.id AS followup_id
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
+       LEFT JOIN daily_followups d ON d.student_id = s.id AND d.date = ?
+      WHERE s.id IN ${idsSql}
+        AND (? IS NULL OR s.circle_id = ?)
+        AND (? IS NULL OR s.center_id = ?)
+      ORDER BY cen.id ASC, c.id ASC, s.id ASC`
+  ).all(date, ...idsParams, circleId, circleId, centerId, centerId);
+  const followups = db.prepare(
+    `SELECT * FROM daily_followups WHERE date = ? AND student_id IN ${idsSql}`
+  ).all(date, ...idsParams);
+  const byStudent = new Map(followups.map((row) => [row.student_id, dailyFollowupPayload(row)]));
+  const plans = db.prepare(
+    `SELECT * FROM plans WHERE student_id IN ${idsSql} AND status = 'active'
+      ORDER BY CASE type WHEN 'hifz' THEN 0 ELSE 1 END, id DESC`
+  ).all(...idsParams);
+  const plansByStudent = new Map();
+  plans.forEach((plan) => {
+    if (!plansByStudent.has(plan.student_id)) plansByStudent.set(plan.student_id, []);
+    plansByStudent.get(plan.student_id).push(plan);
+  });
+  const circle = circleId
+    ? db.prepare(`SELECT c.*, cen.name AS center_name FROM circles c
+                   LEFT JOIN centers cen ON cen.id = c.center_id WHERE c.id = ?`).get(circleId)
+    : null;
+  const center = centerId
+    ? db.prepare(`SELECT * FROM centers WHERE id = ?`).get(centerId)
+    : (circle?.center_id
+      ? db.prepare(`SELECT * FROM centers WHERE id = ?`).get(circle.center_id)
+      : null);
+  res.json({
+    date,
+    center,
+    circle,
+    students: students.map((student) => ({
+      ...student,
+      followup: byStudent.get(student.id) || null,
+      active_plans: plansByStudent.get(student.id) || [],
+    })),
+    summary: {
+      total: students.length,
+      recorded: followups.length,
+      present: followups.filter((row) => row.attendance_status === 'present').length,
+      absent: followups.filter((row) => row.attendance_status === 'absent').length,
+      late: followups.filter((row) => row.attendance_status === 'late').length,
+      excused: followups.filter((row) => row.attendance_status === 'excused').length,
+      hifz_done: followups.filter((row) => row.hifz_status === 'done').length,
+      revision_done: followups.filter((row) => row.revision_status === 'done').length,
+    },
+  });
+});
+
+router.post('/daily-followup/bulk', requireAuth, requireRole('teacher'), (req, res) => {
+  const records = Array.isArray(req.body?.records) ? req.body.records : [];
+  if (!records.length) return res.status(400).json({ error: 'لا توجد متابعات لحفظها' });
+  const results = [];
+  const errors = [];
+  records.forEach((record) => {
+    const result = saveDailyFollowup({
+      ...record,
+      date: record.date || req.body.date,
+      circle_id: record.circle_id || req.body.circle_id,
+      center_id: record.center_id || req.body.center_id,
+    }, req.user);
+    if (result.error) errors.push({ student_id: record.student_id, error: result.error });
+    else results.push({
+      student_id: Number(record.student_id),
+      changed: result.changed,
+      duplicate: Boolean(result.duplicate),
+      correction: Boolean(result.correction),
+      followup: dailyFollowupPayload(result.followup),
+    });
+  });
+  if (errors.length && !results.length) {
+    return res.status(400).json({ error: errors[0].error, errors });
+  }
+  res.status(errors.length ? 207 : 201).json({
+    ok: !errors.length,
+    saved: results.filter((row) => row.changed).length,
+    unchanged: results.filter((row) => !row.changed).length,
+    results,
+    errors,
+  });
+});
+
+router.put('/daily-followup/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const existing = db.prepare(`SELECT * FROM daily_followups WHERE id = ?`).get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'سجل المتابعة غير موجود' });
+  const result = saveDailyFollowup({
+    ...req.body,
+    student_id: existing.student_id,
+    circle_id: req.body?.circle_id || existing.circle_id,
+    center_id: req.body?.center_id || existing.center_id,
+    date: req.body?.date || existing.date,
+  }, req.user);
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  res.json({ ok: true, changed: result.changed, followup: dailyFollowupPayload(result.followup) });
+});
+
+router.get('/students/:id/followup-history', requireAuth, (req, res) => {
+  const studentId = Number(req.params.id);
+  if (!getAccessibleStudentIds(req.user).includes(studentId)) {
+    return res.status(403).json({ error: 'غير مصرح بعرض سجل هذا الطالب' });
+  }
+  const from = String(req.query.from || '0000-01-01');
+  const to = String(req.query.to || '9999-12-31');
+  const student = db.prepare(
+    `SELECT s.*, c.name AS circle_name, cen.name AS center_name
+       FROM students s
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
+      WHERE s.id = ?`
+  ).get(studentId);
+  const rows = db.prepare(
+    `SELECT * FROM daily_followups
+      WHERE student_id = ? AND date BETWEEN ? AND ?
+      ORDER BY date DESC, id DESC LIMIT 366`
+  ).all(studentId, from, to).map(dailyFollowupPayload);
+  const knownDates = new Set(rows.map((row) => row.date));
+  const legacyAttendance = db.prepare(
+    `SELECT * FROM attendance WHERE student_id = ? AND date BETWEEN ? AND ? ORDER BY date DESC`
+  ).all(studentId, from, to);
+  const legacyRecitations = db.prepare(
+    `SELECT * FROM recitations WHERE student_id = ? AND date BETWEEN ? AND ?
+      ORDER BY date DESC, id DESC`
+  ).all(studentId, from, to);
+  const legacyDates = new Set([
+    ...legacyAttendance.map((row) => row.date),
+    ...legacyRecitations.map((row) => row.date),
+  ]);
+  legacyDates.forEach((date) => {
+    if (knownDates.has(date)) return;
+    const attendance = legacyAttendance.find((row) => row.date === date);
+    const hifzRec = legacyRecitations.find((row) => row.date === date && row.type === 'hifz');
+    const revisionRec = legacyRecitations.find((row) =>
+      row.date === date && row.type.startsWith('revision'));
+    const part = (rec) => rec ? normalizeDailyPart({
+      status: 'done', amount: rec.amount_text, surah_number: rec.surah_number,
+      surah_name: rec.surah_name, juz: rec.juz_number, position: rec.position_text,
+      ayah_from: rec.ayah_from, ayah_to: rec.ayah_to, grade: rec.grade, score: rec.score,
+    }) : normalizeDailyPart();
+    rows.push({
+      id: null, legacy: true, student_id: studentId, circle_id: student.circle_id,
+      center_id: student.center_id, date,
+      attendance_status: attendance?.status || null,
+      attendance_note: attendance?.note || '',
+      absence_reason: attendance?.reason || '',
+      hifz: part(hifzRec), revision: part(revisionRec),
+      notes: [hifzRec?.notes, revisionRec?.notes].filter(Boolean).join(' '),
+    });
+  });
+  rows.sort((a, b) => b.date.localeCompare(a.date));
+  res.json({
+    student,
+    history: rows,
+    summary: {
+      days: rows.length,
+      present: rows.filter((row) => row.attendance_status === 'present').length,
+      absent: rows.filter((row) => row.attendance_status === 'absent').length,
+      late: rows.filter((row) => row.attendance_status === 'late').length,
+      excused: rows.filter((row) => row.attendance_status === 'excused').length,
+      hifz_done: rows.filter((row) => row.hifz.status === 'done').length,
+      hifz_not_done: rows.filter((row) => row.hifz.status === 'not_done').length,
+      revision_done: rows.filter((row) => row.revision.status === 'done').length,
+      revision_not_done: rows.filter((row) => row.revision.status === 'not_done').length,
+    },
+  });
+});
+
 
 // ==========================================
 // ATTENDANCE (الحضور والغياب)
@@ -1547,6 +2338,11 @@ function readSchedulePlan(body) {
     participants_count: count(body.participants_count),
     status: body.status || 'planned',
     notes: text(body.notes),
+    objectives: text(body.objectives),
+    details: text(body.details),
+    start_time: text(body.start_time),
+    end_time: text(body.end_time),
+    center_id: body.center_id ? Number(body.center_id) : null,
     planning_group_id: body.planning_group_id ? Number(body.planning_group_id) : null,
     executed_at: text(body.executed_at) || null,
   };
@@ -1561,25 +2357,35 @@ function readSchedulePlan(body) {
     validCount(plan.participants_count) &&
     (!plan.executed_at || /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/.test(plan.executed_at)) &&
     (plan.planning_group_id === null || db.prepare(`SELECT id FROM planning_groups WHERE id = ?`).get(plan.planning_group_id)) &&
-    (plan.circle_id === null || db.prepare(`SELECT id FROM circles WHERE id = ?`).get(plan.circle_id));
-  return valid ? plan : null;
+    (plan.circle_id === null || db.prepare(`SELECT id FROM circles WHERE id = ?`).get(plan.circle_id)) &&
+    (!plan.start_time || /^\d{2}:\d{2}$/.test(plan.start_time)) &&
+    (!plan.end_time || /^\d{2}:\d{2}$/.test(plan.end_time));
+  if (!valid) return null;
+  const resolved = resolveCenterCircle(plan.center_id, plan.circle_id);
+  if (resolved.error) return null;
+  plan.center_id = resolved.center?.id || getDefaultCenter()?.id || null;
+  return plan;
 }
 
 const SCHEDULE_ERROR = 'يرجى إدخال الاسم والتاريخ والمكان، وأن تكون الأعداد صحيحة';
 
-router.get('/schedule-plans', requireAuth, requireRole('teacher'), (_req, res) => {
+router.get('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) => {
+  const centerId = req.query.center_id ? Number(req.query.center_id) : null;
+  const circleId = req.query.circle_id ? Number(req.query.circle_id) : null;
   res.json(
     db
       .prepare(
-        `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
+        `SELECT p.*, c.name AS circle_name, cen.name AS center_name, g.title AS planning_title,
                 s.full_name AS student_name
            FROM schedule_plans p
            LEFT JOIN circles c ON c.id = p.circle_id
+           LEFT JOIN centers cen ON cen.id = p.center_id
            LEFT JOIN planning_groups g ON g.id = p.planning_group_id
            LEFT JOIN students s ON s.id = g.student_id
+          WHERE (? IS NULL OR p.center_id = ?) AND (? IS NULL OR p.circle_id = ?)
           ORDER BY p.date DESC, p.id DESC`
       )
-      .all()
+      .all(centerId, centerId, circleId, circleId)
   );
 });
 
@@ -1679,42 +2485,65 @@ router.delete('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, 
 // ==========================================
 
 function planningPayload(req) {
-  const ids = getAccessibleStudentIds(req.user);
+  const centerId = req.query?.center_id ? Number(req.query.center_id) : null;
+  const circleId = req.query?.circle_id ? Number(req.query.circle_id) : null;
+  let ids = getAccessibleStudentIds(req.user);
+  if (centerId || circleId) {
+    const allowed = inClause(ids);
+    ids = db.prepare(
+      `SELECT id FROM students WHERE id IN ${allowed.sql}
+         AND (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)`
+    ).all(...allowed.params, centerId, centerId, circleId, circleId).map((row) => row.id);
+  }
   const { sql: idsSql, params: idsParams } = inClause(ids);
   const plans = db.prepare(
-    `SELECT p.*, s.full_name AS student_name, c.name AS circle_name,
+    `SELECT p.*, s.full_name AS student_name, s.center_id, s.circle_id,
+            c.name AS circle_name, cen.name AS center_name,
             g.title AS planning_title
        FROM plans p
        JOIN students s ON s.id = p.student_id
        LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN centers cen ON cen.id = s.center_id
        LEFT JOIN planning_groups g ON g.id = p.planning_group_id
       WHERE p.student_id IN ${idsSql}
       ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, p.id DESC`
   ).all(...idsParams);
   const schedulePlans = req.user.role === 'teacher'
     ? db.prepare(
-        `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
-                s.full_name AS student_name
+        `SELECT p.*, c.name AS circle_name, cen.name AS center_name,
+                g.title AS planning_title, s.full_name AS student_name
            FROM schedule_plans p
            LEFT JOIN circles c ON c.id = p.circle_id
+           LEFT JOIN centers cen ON cen.id = p.center_id
            LEFT JOIN planning_groups g ON g.id = p.planning_group_id
            LEFT JOIN students s ON s.id = g.student_id
+          WHERE (? IS NULL OR p.center_id = ?) AND (? IS NULL OR p.circle_id = ?)
           ORDER BY p.date DESC, p.id DESC`
-      ).all()
+      ).all(centerId, centerId, circleId, circleId)
     : [];
   const groups = db.prepare(
     `SELECT g.*, s.full_name AS student_name, c.name AS circle_name,
+            cen.name AS center_name,
             (SELECT COUNT(*) FROM plans p WHERE p.planning_group_id = g.id) AS plan_count,
+            (SELECT COUNT(DISTINCT p.student_id) FROM plans p
+              WHERE p.planning_group_id = g.id) AS student_count,
             (SELECT COUNT(*) FROM schedule_plans sp WHERE sp.planning_group_id = g.id) AS schedule_count,
             (SELECT COUNT(*) FROM schedule_plans sp
               WHERE sp.planning_group_id = g.id AND sp.status = 'done') AS executed_count
        FROM planning_groups g
        LEFT JOIN students s ON s.id = g.student_id
        LEFT JOIN circles c ON c.id = g.circle_id
-      WHERE (? = 'teacher' OR g.student_id IN ${idsSql})
+       LEFT JOIN centers cen ON cen.id = g.center_id
+      WHERE (? = 'teacher' OR g.student_id IN ${idsSql}
+             OR EXISTS (SELECT 1 FROM plans p
+                         WHERE p.planning_group_id = g.id AND p.student_id IN ${idsSql}))
+        AND (? IS NULL OR g.center_id = ?)
+        AND (? IS NULL OR g.circle_id = ?)
       ORDER BY g.created_at DESC, g.id DESC`
-  ).all(req.user.role, ...idsParams);
+  ).all(req.user.role, ...idsParams, ...idsParams, centerId, centerId, circleId, circleId);
   return {
+    center_id: centerId,
+    circle_id: circleId,
     groups,
     plans,
     schedule_plans: schedulePlans,
@@ -1729,95 +2558,187 @@ function planningPayload(req) {
   };
 }
 
-router.get('/planning', requireAuth, (req, res) => {
-  res.json(planningPayload(req));
-});
-
-router.post('/planning', requireAuth, requireRole('teacher'), (req, res) => {
-  const body = req.body || {};
+function readPlanningSections(body) {
   const enabled = (section) => Boolean(section && section.enabled !== false && Object.keys(section).length);
-  const sections = {
+  return {
     hifz: enabled(body.hifz) ? body.hifz : null,
     revision: enabled(body.revision) ? body.revision : null,
     lesson: enabled(body.lesson) ? body.lesson : null,
     activity: enabled(body.activity) ? body.activity : null,
   };
-  if (!Object.values(sections).some(Boolean)) {
-    return res.status(400).json({ error: 'فعّل قسمًا واحدًا على الأقل من التخطيط' });
-  }
-  const studentId = body.student_id ? Number(body.student_id) : null;
-  const circleId = body.circle_id ? Number(body.circle_id) : null;
-  const student = studentId
-    ? db.prepare(`SELECT id, full_name, circle_id FROM students WHERE id = ?`).get(studentId)
-    : null;
-  if ((sections.hifz || sections.revision) && !student) {
-    return res.status(400).json({ error: 'اختر الطالب لخطة الحفظ أو المراجعة' });
-  }
-  if (circleId && !db.prepare(`SELECT id FROM circles WHERE id = ?`).get(circleId)) {
-    return res.status(400).json({ error: 'الحلقة غير موجودة' });
-  }
+}
 
-  const readStudyPlan = (section, type) => {
-    if (!section) return null;
-    const plan = {
-      title: String(section.title || '').trim(),
-      type,
-      surah_from: String(section.surah_from || '').trim(),
-      surah_to: String(section.surah_to || '').trim(),
-      daily_target: String(section.daily_target || '').trim(),
-      start_date: String(section.start_date || getToday()).trim(),
-      end_date: String(section.end_date || getToday()).trim(),
-      notes: String(section.notes || '').trim(),
-    };
-    const valid = plan.title && plan.surah_from && plan.surah_to && plan.daily_target &&
-      /^\d{4}-\d{2}-\d{2}$/.test(plan.start_date) &&
-      /^\d{4}-\d{2}-\d{2}$/.test(plan.end_date) &&
-      plan.end_date >= plan.start_date;
-    return valid ? plan : false;
-  };
-  const hifz = readStudyPlan(sections.hifz, 'hifz');
-  const revision = readStudyPlan(sections.revision, 'revision');
-  if (hifz === false || revision === false) {
-    return res.status(400).json({ error: 'أكمل عنوان الحفظ/المراجعة والنطاق والهدف اليومي والتواريخ' });
+function readStudyPlanSection(section, type, fallbackStudentId) {
+  if (!section) return null;
+  const rawStudents = Array.isArray(section.students) && section.students.length
+    ? section.students
+    : (fallbackStudentId ? [{ student_id: fallbackStudentId }] : []);
+  const students = rawStudents.map((item) => ({
+    id: item.id ? Number(item.id) : null,
+    student_id: Number(item.student_id || item.id),
+    title: String(item.title || section.title || '').trim(),
+    daily_target: String(item.daily_target || item.amount || section.daily_target || '').trim(),
+    surah_from: String(item.surah_from || section.surah_from || '').trim(),
+    surah_to: String(item.surah_to || section.surah_to || '').trim(),
+    start_date: String(item.start_date || section.start_date || getToday()).trim(),
+    end_date: String(item.end_date || section.end_date || getToday()).trim(),
+    notes: String(item.notes || section.notes || '').trim(),
+    progress_percent: item.progress_percent === undefined
+      ? undefined : Math.min(100, Math.max(0, Number(item.progress_percent) || 0)),
+    status: ['active', 'completed', 'paused'].includes(item.status) ? item.status : undefined,
+  }));
+  const valid = students.length && students.every((plan) =>
+    plan.student_id && plan.title && plan.surah_from && plan.surah_to && plan.daily_target &&
+    /^\d{4}-\d{2}-\d{2}$/.test(plan.start_date) &&
+    /^\d{4}-\d{2}-\d{2}$/.test(plan.end_date) &&
+    plan.end_date >= plan.start_date);
+  return valid ? { type, students } : false;
+}
+
+function preparePlanning(body, existingGroup = null) {
+  const sections = readPlanningSections(body);
+  if (!Object.values(sections).some(Boolean)) {
+    return { error: 'فعّل قسمًا واحدًا على الأقل من التخطيط' };
   }
-  const effectiveCircleId = circleId || student?.circle_id || null;
+  const fallbackStudentId = body.student_id ? Number(body.student_id) : existingGroup?.student_id;
+  const hifz = readStudyPlanSection(sections.hifz, 'hifz', fallbackStudentId);
+  const revision = readStudyPlanSection(sections.revision, 'revision', fallbackStudentId);
+  if (hifz === false || revision === false) {
+    return { error: 'اختر الطلاب وأكمل مقدار كل طالب وعنوان الحفظ/المراجعة والنطاق والتواريخ' };
+  }
+  const studyStudents = [...(hifz?.students || []), ...(revision?.students || [])];
+  const studentRows = [...new Set(studyStudents.map((plan) => plan.student_id))]
+    .map((id) => db.prepare(`SELECT * FROM students WHERE id = ?`).get(id));
+  if (studentRows.some((student) => !student)) return { error: 'أحد الطلاب المختارين غير موجود' };
+  const circleId = body.circle_id ? Number(body.circle_id)
+    : (existingGroup?.circle_id || studentRows[0]?.circle_id || null);
+  if (studentRows.some((student) => circleId && Number(student.circle_id) !== Number(circleId))) {
+    return { error: 'كل طلاب خطة الحفظ والمراجعة يجب أن يكونوا في الحلقة المختارة' };
+  }
+  const resolved = resolveCenterCircle(
+    body.center_id || existingGroup?.center_id || studentRows[0]?.center_id,
+    circleId
+  );
+  if (resolved.error) return { error: resolved.error };
+  const center = resolved.center || ensureDefaultCenter();
+  if (studentRows.some((student) => student.center_id &&
+      Number(student.center_id) !== Number(center.id))) {
+    return { error: 'كل طلاب التخطيط يجب أن يكونوا في المركز المختار' };
+  }
   const lesson = sections.lesson
-    ? readSchedulePlan({ ...sections.lesson, kind: 'lesson', circle_id: sections.lesson.circle_id || effectiveCircleId })
+    ? readSchedulePlan({
+        ...sections.lesson, kind: 'lesson',
+        circle_id: sections.lesson.circle_id || circleId,
+        center_id: sections.lesson.center_id || center.id,
+      })
     : null;
   const activity = sections.activity
-    ? readSchedulePlan({ ...sections.activity, kind: 'activity', circle_id: sections.activity.circle_id || effectiveCircleId })
+    ? readSchedulePlan({
+        ...sections.activity, kind: 'activity',
+        circle_id: sections.activity.circle_id || circleId,
+        center_id: sections.activity.center_id || center.id,
+      })
     : null;
   if ((sections.lesson && !lesson) || (sections.activity && !activity)) {
-    return res.status(400).json({ error: SCHEDULE_ERROR });
+    return { error: SCHEDULE_ERROR };
   }
+  if ((lesson || activity) && !circleId) {
+    return { error: 'اختر الحلقة لخطة الدروس والأنشطة' };
+  }
+  return {
+    sections, hifz, revision, lesson, activity, studentRows,
+    circleId, center,
+    title: String(body.title || hifz?.students[0]?.title || revision?.students[0]?.title ||
+      lesson?.title || activity?.title || 'خطة جديدة').trim(),
+  };
+}
 
+function notifyPlanningGroup(groupId, prepared, user, isCorrection = false) {
+  const lines = [
+    prepared.hifz ? `الحفظ: ${prepared.hifz.students[0].title} (${prepared.hifz.students[0].surah_from} إلى ${prepared.hifz.students[0].surah_to})` : '',
+    prepared.revision ? `المراجعة: ${prepared.revision.students[0].title} (${prepared.revision.students[0].surah_from} إلى ${prepared.revision.students[0].surah_to})` : '',
+    prepared.lesson ? `الدرس: ${prepared.lesson.title} — ${prepared.lesson.date}${prepared.lesson.start_time ? ` ${prepared.lesson.start_time}` : ''}، ${prepared.lesson.place}` : '',
+    prepared.activity ? `النشاط: ${prepared.activity.title} — ${prepared.activity.date}${prepared.activity.start_time ? ` ${prepared.activity.start_time}` : ''}، ${prepared.activity.place}` : '',
+  ].filter(Boolean);
+  const version = hashPayload({
+    title: prepared.title,
+    hifz: prepared.hifz?.students,
+    revision: prepared.revision?.students,
+    lesson: prepared.lesson,
+    activity: prepared.activity,
+  }).slice(0, 16);
+  const notifiedStudents = new Set(prepared.studentRows.map((student) => student.id));
+  if (prepared.lesson || prepared.activity) {
+    db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(prepared.circleId)
+      .forEach((row) => notifiedStudents.add(row.id));
+  }
+  notifiedStudents.forEach((id) => {
+    const ownLines = [...lines];
+    [prepared.hifz, prepared.revision].forEach((section) => {
+      const own = section?.students.find((plan) => plan.student_id === id);
+      if (own) {
+        ownLines.push(`${section.type === 'hifz' ? 'مقدار الحفظ المطلوب' : 'مقدار المراجعة المطلوب'}: ${own.daily_target}`);
+      }
+    });
+    notifyStudentAndParent(
+      id,
+      isCorrection ? 'تصحيح: تحديث التخطيط' : 'خطة جديدة في التخطيط',
+      ownLines.join('\n'),
+      'plan',
+      {
+        dedupeKey: `planning-group:${groupId}:${version}:student:${id}`,
+        eventType: isCorrection ? 'planning_correction' : 'planning_created',
+        isCorrection,
+        sourceType: 'planning_group',
+        sourceId: groupId,
+        notifyGuardianWithoutAccount: true,
+      }
+    );
+  });
+  notifyTeachers(isCorrection ? 'تصحيح: تحديث تخطيط' : 'تم إنشاء تخطيط جديد', lines.join('\n'), {
+    category: 'plan',
+    eventType: isCorrection ? 'planning_correction' : 'planning_created',
+    isCorrection,
+    dedupeKey: `planning-group:${groupId}:${version}:teachers`,
+    excludeUserId: user.id,
+    sourceType: 'planning_group',
+    sourceId: groupId,
+  });
+}
+
+router.get('/planning', requireAuth, (req, res) => {
+  res.json(planningPayload(req));
+});
+
+router.post('/planning', requireAuth, requireRole('teacher'), (req, res) => {
+  const prepared = preparePlanning(req.body || {});
+  if (prepared.error) return res.status(400).json({ error: prepared.error });
   let groupId;
   const createdPlans = [];
   const createdSchedule = [];
   db.exec('BEGIN');
   try {
+    const onlyStudent = prepared.studentRows.length === 1 ? prepared.studentRows[0].id : null;
     const group = db.prepare(
-      `INSERT INTO planning_groups (title, student_id, circle_id, created_by)
-       VALUES (?, ?, ?, ?)`
-    ).run(
-      String(body.title || hifz?.title || revision?.title || lesson?.title || activity?.title || 'خطة جديدة').trim(),
-      studentId,
-      effectiveCircleId,
-      req.user.id
-    );
+      `INSERT INTO planning_groups (title, student_id, circle_id, center_id, created_by)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(prepared.title, onlyStudent, prepared.circleId, prepared.center.id, req.user.id);
     groupId = Number(group.lastInsertRowid);
-    [hifz, revision].filter(Boolean).forEach((plan) => {
-      const result = db.prepare(
-        `INSERT INTO plans
-           (student_id, title, type, surah_from, surah_to, daily_target,
-            start_date, end_date, progress_percent, status, notes, created_by, planning_group_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)`
-      ).run(studentId, plan.title, plan.type, plan.surah_from, plan.surah_to,
-        plan.daily_target, plan.start_date, plan.end_date, plan.notes, req.user.id, groupId);
-      createdPlans.push(Number(result.lastInsertRowid));
+    [prepared.hifz, prepared.revision].filter(Boolean).forEach((section) => {
+      section.students.forEach((plan) => {
+        const result = db.prepare(
+          `INSERT INTO plans
+             (student_id, title, type, surah_from, surah_to, daily_target,
+              start_date, end_date, progress_percent, status, notes, created_by, planning_group_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)`
+        ).run(plan.student_id, plan.title, section.type, plan.surah_from, plan.surah_to,
+          plan.daily_target, plan.start_date, plan.end_date, plan.notes, req.user.id, groupId);
+        createdPlans.push(Number(result.lastInsertRowid));
+      });
     });
-    [lesson, activity].filter(Boolean).forEach((plan) => {
+    [prepared.lesson, prepared.activity].filter(Boolean).forEach((plan) => {
       plan.planning_group_id = groupId;
+      plan.center_id = prepared.center.id;
       plan.executed_at = plan.status === 'done'
         ? (plan.executed_at || `${plan.date} 00:00:00`)
         : null;
@@ -1832,69 +2753,119 @@ router.post('/planning', requireAuth, requireRole('teacher'), (req, res) => {
     db.exec('ROLLBACK');
     throw error;
   }
-
-  // One combined, deduplicated notification instead of four separate ones.
-  const lines = [
-    hifz ? `الحفظ: ${hifz.title} (${hifz.surah_from} إلى ${hifz.surah_to}) — ${hifz.daily_target}` : '',
-    revision ? `المراجعة: ${revision.title} (${revision.surah_from} إلى ${revision.surah_to}) — ${revision.daily_target}` : '',
-    lesson ? `الدرس: ${lesson.title} — ${lesson.date}، ${lesson.place}` : '',
-    activity ? `النشاط: ${activity.title} — ${activity.date}، ${activity.place}` : '',
-  ].filter(Boolean);
-  const notifiedStudents = new Set();
-  if (studentId) notifiedStudents.add(studentId);
-  if (lesson || activity) {
-    const rows = effectiveCircleId
-      ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(effectiveCircleId)
-      : db.prepare(`SELECT id FROM students`).all();
-    rows.forEach((row) => notifiedStudents.add(row.id));
-  }
-  notifiedStudents.forEach((id) => {
-    notifyStudentAndParent(
-      id,
-      'خطة جديدة في التخطيط',
-      lines.join('\n'),
-      'plan',
-      {
-        dedupeKey: `planning-group:${groupId}:student:${id}`,
-        eventType: 'planning_created',
-        sourceType: 'planning_group',
-        sourceId: groupId,
-        notifyGuardianWithoutAccount: true,
-      }
-    );
-  });
-  notifyTeachers('تم إنشاء تخطيط جديد', lines.join('\n'), {
-    category: 'plan',
-    eventType: 'planning_created',
-    dedupeKey: `planning-group:${groupId}:teachers`,
-    excludeUserId: req.user.id,
-    sourceType: 'planning_group',
-    sourceId: groupId,
-  });
-
+  notifyPlanningGroup(groupId, prepared, req.user, false);
   res.status(201).json({
     ok: true,
     planning_group_id: groupId,
     plan_ids: createdPlans,
     schedule_plan_ids: createdSchedule,
-    ...planningPayload(req),
+    ...planningPayload({ ...req, query: {} }),
   });
 });
 
+router.put('/planning/:id', requireAuth, requireRole('teacher'), (req, res) => {
+  const group = db.prepare(`SELECT * FROM planning_groups WHERE id = ?`).get(req.params.id);
+  if (!group) return res.status(404).json({ error: 'مجموعة التخطيط غير موجودة' });
+  const prepared = preparePlanning(req.body || {}, group);
+  if (prepared.error) return res.status(400).json({ error: prepared.error });
+  const existingPlans = db.prepare(`SELECT * FROM plans WHERE planning_group_id = ?`).all(group.id);
+  const existingSchedule = db.prepare(`SELECT * FROM schedule_plans WHERE planning_group_id = ?`).all(group.id);
+  const updatedPlans = [];
+  const updatedSchedule = [];
+  db.exec('BEGIN');
+  try {
+    const onlyStudent = prepared.studentRows.length === 1 ? prepared.studentRows[0].id : null;
+    db.prepare(
+      `UPDATE planning_groups SET title = ?, student_id = ?, circle_id = ?, center_id = ?
+        WHERE id = ?`
+    ).run(prepared.title, onlyStudent, prepared.circleId, prepared.center.id, group.id);
+    [prepared.hifz, prepared.revision].filter(Boolean).forEach((section) => {
+      section.students.forEach((plan) => {
+        const existing = existingPlans.find((row) =>
+          (plan.id && row.id === plan.id) ||
+          (!plan.id && row.type === section.type && row.student_id === plan.student_id));
+        if (existing) {
+          const progress = plan.progress_percent ?? existing.progress_percent;
+          const status = plan.status ||
+            (progress >= 100 ? 'completed' : existing.status === 'completed' ? 'active' : existing.status);
+          db.prepare(
+            `UPDATE plans SET student_id = ?, title = ?, type = ?, surah_from = ?,
+                    surah_to = ?, daily_target = ?, start_date = ?, end_date = ?,
+                    progress_percent = ?, status = ?, notes = ?
+              WHERE id = ?`
+          ).run(plan.student_id, plan.title, section.type, plan.surah_from, plan.surah_to,
+            plan.daily_target, plan.start_date, plan.end_date, progress, status,
+            plan.notes, existing.id);
+          updatedPlans.push(existing.id);
+        } else {
+          const result = db.prepare(
+            `INSERT INTO plans
+               (student_id, title, type, surah_from, surah_to, daily_target,
+                start_date, end_date, progress_percent, status, notes, created_by, planning_group_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(plan.student_id, plan.title, section.type, plan.surah_from, plan.surah_to,
+            plan.daily_target, plan.start_date, plan.end_date,
+            plan.progress_percent || 0, plan.status || 'active', plan.notes,
+            req.user.id, group.id);
+          updatedPlans.push(Number(result.lastInsertRowid));
+        }
+      });
+    });
+    [prepared.lesson, prepared.activity].filter(Boolean).forEach((plan) => {
+      const existing = existingSchedule.find((row) => row.kind === plan.kind);
+      plan.planning_group_id = group.id;
+      plan.center_id = prepared.center.id;
+      plan.executed_at = plan.status === 'done'
+        ? (plan.executed_at || existing?.executed_at || `${plan.date} 00:00:00`)
+        : null;
+      const columns = Object.keys(plan);
+      if (existing) {
+        db.prepare(
+          `UPDATE schedule_plans SET ${columns.map((column) => `${column} = ?`).join(', ')},
+                  updated_at = datetime('now') WHERE id = ?`
+        ).run(...Object.values(plan), existing.id);
+        updatedSchedule.push(existing.id);
+      } else {
+        const result = db.prepare(
+          `INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+        ).run(...Object.values(plan));
+        updatedSchedule.push(Number(result.lastInsertRowid));
+      }
+    });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  notifyPlanningGroup(group.id, prepared, req.user, true);
+  res.json({
+    ok: true,
+    planning_group_id: group.id,
+    plan_ids: updatedPlans,
+    schedule_plan_ids: updatedSchedule,
+    ...planningPayload({ ...req, query: {} }),
+  });
+});
+
+
 router.get('/executed', requireAuth, requireRole('teacher'), (req, res) => {
+  const centerId = req.query.center_id ? Number(req.query.center_id) : null;
+  const circleId = req.query.circle_id ? Number(req.query.circle_id) : null;
   const rows = db.prepare(
-    `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
+    `SELECT p.*, c.name AS circle_name, cen.name AS center_name, g.title AS planning_title,
             s.full_name AS student_name,
             CASE WHEN p.target_count > 0 AND p.participants_count IS NOT NULL
               THEN ROUND(100.0 * p.participants_count / p.target_count)
               ELSE NULL END AS participation_percent
        FROM schedule_plans p
        LEFT JOIN circles c ON c.id = p.circle_id
+       LEFT JOIN centers cen ON cen.id = p.center_id
        LEFT JOIN planning_groups g ON g.id = p.planning_group_id
        LEFT JOIN students s ON s.id = g.student_id
+      WHERE (? IS NULL OR p.center_id = ?) AND (? IS NULL OR p.circle_id = ?)
       ORDER BY CASE p.status WHEN 'planned' THEN 0 WHEN 'postponed' THEN 1 WHEN 'done' THEN 2 ELSE 3 END,
                p.date DESC, p.id DESC`
-  ).all();
+  ).all(centerId, centerId, circleId, circleId);
   const summary = {
     total: rows.length,
     planned: rows.filter((r) => r.status === 'planned').length,
@@ -2105,7 +3076,17 @@ router.delete('/certificates/:id', requireAuth, requireRole('teacher'), (req, re
 // ==========================================
 
 router.get('/reports/overview', requireAuth, (req, res) => {
-  const ids = getAccessibleStudentIds(req.user);
+  let ids = getAccessibleStudentIds(req.user);
+  const reportCenterId = req.query.center_id ? Number(req.query.center_id) : null;
+  const reportCircleId = req.query.circle_id ? Number(req.query.circle_id) : null;
+  if (reportCenterId || reportCircleId) {
+    const allowed = inClause(ids);
+    ids = db.prepare(
+      `SELECT id FROM students WHERE id IN ${allowed.sql}
+         AND (? IS NULL OR center_id = ?) AND (? IS NULL OR circle_id = ?)`
+    ).all(...allowed.params, reportCenterId, reportCenterId, reportCircleId, reportCircleId)
+      .map((row) => row.id);
+  }
   const { sql: idsSql, params: idsParams } = inClause(ids);
 
   const attendanceByDay = db
@@ -2157,10 +3138,11 @@ router.get('/reports/overview', requireAuth, (req, res) => {
                FROM attendance a WHERE a.circle_id = c.id) AS attendance_rate
        FROM circles c
        LEFT JOIN students s ON s.circle_id = c.id
+       WHERE (? IS NULL OR c.center_id = ?) AND (? IS NULL OR c.id = ?)
        GROUP BY c.id
        ORDER BY c.id ASC`
     )
-    .all();
+    .all(reportCenterId, reportCenterId, reportCircleId, reportCircleId);
 
   const recitationByType = db
     .prepare(

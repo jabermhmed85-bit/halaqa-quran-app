@@ -2,9 +2,11 @@ import { api } from '../api.js';
 import { escapeHtml, icons, openModal, showToast } from '../ui.js';
 
 export async function renderCirclesView(container, ctx) {
-  const { user } = ctx;
+  const { user, navigate } = ctx;
   const isTeacher = user.role === 'teacher';
-  const circles = await api.get('/circles');
+  const centers = await api.get('/centers');
+  let selectedCenter = ctx.center_id ? String(ctx.center_id) : '';
+  const circles = await api.get(selectedCenter ? `/circles?center_id=${selectedCenter}` : '/circles');
 
   function openCircleForm(existing = null) {
     openModal({
@@ -12,6 +14,12 @@ export async function renderCirclesView(container, ctx) {
       bodyHtml: `
         <form id="circle-form">
           <div class="form-grid">
+            <div class="form-group full">
+              <label class="form-label">المركز</label>
+              <select class="form-control" name="center_id" required>
+                ${centers.map((center) => `<option value="${center.id}" ${Number(existing?.center_id || selectedCenter || centers[0]?.id) === center.id ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+              </select>
+            </div>
             <div class="form-group full">
               <label class="form-label">اسم الحلقة</label>
               <input class="form-control" name="name" required value="${escapeHtml(existing?.name || '')}" placeholder="مثال: حلقة الفجر المباركة" />
@@ -79,6 +87,15 @@ export async function renderCirclesView(container, ctx) {
       </div>
       ${isTeacher ? `<button type="button" class="btn btn-primary" id="add-circle-btn">${icons.plus} حلقة جديدة</button>` : ''}
     </div>
+    <div class="filter-bar hierarchy-filter">
+      <label>المركز
+        <select class="form-control" id="circle-center-filter">
+          <option value="">كل المراكز</option>
+          ${centers.map((center) => `<option value="${center.id}" ${selectedCenter === String(center.id) ? 'selected' : ''}>${escapeHtml(center.name)}</option>`).join('')}
+        </select>
+      </label>
+      <button type="button" class="btn btn-ghost" id="go-centers">إدارة المراكز</button>
+    </div>
 
     ${
       circles.length
@@ -90,6 +107,7 @@ export async function renderCirclesView(container, ctx) {
               <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:8px;">
                 <div>
                   <span class="badge badge-emerald">${escapeHtml(c.level)}</span>
+                  <span class="badge badge-gold">${escapeHtml(c.center_name || 'بدون مركز')}</span>
                   <h3 style="font-size:1.12rem; color:var(--emerald-900); margin-top:8px;">${escapeHtml(c.name)}</h3>
                 </div>
                 ${
@@ -113,6 +131,11 @@ export async function renderCirclesView(container, ctx) {
                 <span><strong>${c.student_count || 0}</strong> طالب</span>
                 <span class="badge badge-gold">متوسط التقييم: ${c.avg_score || 0}%</span>
               </div>
+              <div class="hierarchy-actions">
+                <button type="button" class="btn btn-primary btn-sm" data-circle-daily="${c.id}">المتابعة اليومية</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-circle-students="${c.id}">الطلاب</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-circle-planning="${c.id}">التخطيط</button>
+              </div>
             </div>
           `
             )
@@ -123,6 +146,25 @@ export async function renderCirclesView(container, ctx) {
   `;
 
   container.querySelector('#add-circle-btn')?.addEventListener('click', () => openCircleForm());
+  container.querySelector('#go-centers')?.addEventListener('click', () => navigate('centers'));
+  container.querySelector('#circle-center-filter')?.addEventListener('change', (event) => {
+    renderCirclesView(container, { ...ctx, center_id: event.target.value || undefined });
+  });
+  container.querySelectorAll('[data-circle-daily]').forEach((button) =>
+    button.addEventListener('click', () => {
+      const circle = circles.find((item) => item.id === Number(button.dataset.circleDaily));
+      navigate('daily', { center_id: circle?.center_id, circle_id: circle?.id });
+    }));
+  container.querySelectorAll('[data-circle-students]').forEach((button) =>
+    button.addEventListener('click', () => {
+      const circle = circles.find((item) => item.id === Number(button.dataset.circleStudents));
+      navigate('students', { center_id: circle?.center_id, circle_id: circle?.id });
+    }));
+  container.querySelectorAll('[data-circle-planning]').forEach((button) =>
+    button.addEventListener('click', () => {
+      const circle = circles.find((item) => item.id === Number(button.dataset.circlePlanning));
+      navigate('planning', { center_id: circle?.center_id, circle_id: circle?.id });
+    }));
   container.querySelectorAll('[data-edit-circle]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const c = circles.find((x) => x.id === Number(btn.dataset.editCircle));
