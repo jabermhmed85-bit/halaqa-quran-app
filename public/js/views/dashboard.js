@@ -24,7 +24,7 @@ export async function renderDashboardView(container, ctx) {
       : `أهلاً بك يا بطل، ${user.name}`;
 
   const heroDesc = isTeacher
-    ? 'ملخص اليوم لحلقاتك القرآنية: متابعة الحضور، تسجيل التسميع الجديد، خطط الحفظ، والاختبارات القادمة.'
+    ? 'ملخص اليوم لحلقاتك القرآنية: متابعة الحضور، تسجيل التسميع الجديد، التخطيط والمنفذ، والاختبارات القادمة.'
     : isParent
       ? 'تابع مسيرة أبنائك في حفظ كتاب الله، الحضور اليومي، تقييمات التسميع، والشهادات المستلمة أولاً بأول.'
       : 'استمر في رحلتك المباركة مع القرآن الكريم — راجع مهامك اليومية، وتقدمك في الحفظ، ومواعيد الاختبارات.';
@@ -124,7 +124,7 @@ export async function renderDashboardView(container, ctx) {
             <button type="button" class="btn btn-secondary" data-nav="attendance">${icons.checkSquare} رصد الحضور</button>
           `
             : `
-            <button type="button" class="btn btn-gold" data-nav="plans">${icons.target} خطة الحفظ</button>
+            <button type="button" class="btn btn-gold" data-nav="planning">${icons.target} التخطيط</button>
             <button type="button" class="btn btn-secondary" data-nav="exams">${icons.clipboard} الاختبارات</button>
           `
         }
@@ -139,24 +139,44 @@ export async function renderDashboardView(container, ctx) {
           ? `
             <button type="button" data-nav="attendance">${icons.checkSquare}<span><strong>رصد الحضور</strong><small>تسجيل اليوم بسرعة</small></span></button>
             <button type="button" data-nav="recitation">${icons.bookOpen}<span><strong>تسجيل التسميع</strong><small>حفظ أو مراجعة جديدة</small></span></button>
-            <button type="button" data-nav="students">${icons.users}<span><strong>الطلاب والحلقات</strong><small>عرض الملفات والبيانات</small></span></button>
+            <button type="button" data-nav="planning">${icons.target}<span><strong>التخطيط</strong><small>حفظ ومراجعة ودروس وأنشطة</small></span></button>
+            <button type="button" data-nav="executed">${icons.checkSquare}<span><strong>المنفذ</strong><small>ما تم تنفيذه فعليًا</small></span></button>
             <button type="button" data-nav="messages" data-tab="service">${icons.phone}<span><strong>خدمة العملاء</strong><small>التواصل عبر واتساب</small></span></button>
           `
           : isParent
             ? `
               <button type="button" data-nav="students">${icons.users}<span><strong>أبنائي</strong><small>متابعة الحسابات والنتائج</small></span></button>
-              <button type="button" data-nav="plans">${icons.target}<span><strong>خطط الحفظ</strong><small>مستوى التقدم الحالي</small></span></button>
+              <button type="button" data-nav="planning">${icons.target}<span><strong>التخطيط</strong><small>الحفظ والمراجعة والتقدم</small></span></button>
               <button type="button" data-nav="exams">${icons.clipboard}<span><strong>الاختبارات</strong><small>المواعيد والنتائج</small></span></button>
               <button type="button" data-nav="messages" data-tab="service">${icons.phone}<span><strong>خدمة العملاء</strong><small>التواصل عبر واتساب</small></span></button>
             `
             : `
               <button type="button" data-nav="recitation">${icons.bookOpen}<span><strong>ورد الحفظ</strong><small>التسميع والمراجعة</small></span></button>
-              <button type="button" data-nav="plans">${icons.target}<span><strong>خطة اليوم</strong><small>المهام والمقدار المتبقي</small></span></button>
+              <button type="button" data-nav="planning">${icons.target}<span><strong>تخطيطي</strong><small>المهام والمقدار المتبقي</small></span></button>
               <button type="button" data-nav="exams">${icons.clipboard}<span><strong>اختباراتي</strong><small>المواعيد والنتائج</small></span></button>
               <button type="button" data-nav="messages" data-tab="service">${icons.phone}<span><strong>خدمة العملاء</strong><small>التواصل عبر واتساب</small></span></button>
             `
       }
     </div>
+
+    ${isTeacher && data.planningSummary ? `
+      <section class="card planning-overview">
+        <div class="card-header">
+          <div><h3 class="card-title">التخطيط والمنفذ</h3><p class="card-subtitle">نظرة سريعة على المخطط وما نُفذ فعليًا</p></div>
+          <div class="card-actions">
+            <button type="button" class="btn btn-ghost btn-sm" data-nav="planning">التخطيط</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-nav="executed">المنفذ</button>
+          </div>
+        </div>
+        <div class="planning-overview-stats">
+          <div><span>خطط نشطة</span><strong>${data.planningSummary.active_plan_count}</strong></div>
+          <div><span>بانتظار التنفيذ</span><strong>${data.planningSummary.planned_count}</strong></div>
+          <div><span>منفذ</span><strong>${data.planningSummary.executed_count}</strong></div>
+          <div><span>مؤجل</span><strong>${data.planningSummary.postponed_count}</strong></div>
+        </div>
+        ${data.upcomingSchedule?.length ? `<div class="item-list">${data.upcomingSchedule.map((item) => `
+          <div class="list-row"><div><strong>${escapeHtml(item.title)}</strong><small>${item.kind === 'lesson' ? 'درس' : 'نشاط'} • ${escapeHtml(item.circle_name || 'جميع الحلقات')}</small></div><span class="badge badge-info">${shortDateAr(item.date)}</span></div>`).join('')}</div>` : ''}
+      </section>` : ''}
 
     <div class="grid-dashboard">
       <div class="card">
@@ -232,8 +252,8 @@ export async function renderDashboardView(container, ctx) {
 
         <div class="card">
           <div class="card-header">
-            <h3 class="card-title">خطط الحفظ النشطة</h3>
-            <button type="button" class="btn btn-ghost btn-sm" data-nav="plans">إدارة الخطط</button>
+            <h3 class="card-title">التخطيط النشط</h3>
+            <button type="button" class="btn btn-ghost btn-sm" data-nav="planning">فتح التخطيط</button>
           </div>
           ${
             data.activePlans.length
@@ -257,7 +277,7 @@ export async function renderDashboardView(container, ctx) {
                   )
                   .join('')}
               </div>`
-              : `<div class="empty-state" style="padding:18px">لا توجد خطط نشطة حاليًا.</div>`
+              : `<div class="empty-state" style="padding:18px">لا يوجد تخطيط نشط حاليًا.</div>`
           }
         </div>
       </div>

@@ -6,8 +6,7 @@ import { renderCirclesView } from './views/circles.js';
 import { renderStudentsView } from './views/students.js';
 import { renderAttendanceView } from './views/attendance.js';
 import { renderRecitationView } from './views/recitation.js';
-import { renderPlansView } from './views/plans.js';
-import { renderActivitiesView } from './views/activities.js';
+import { renderPlanningView, renderExecutedView } from './views/planning.js';
 import { renderExamsView } from './views/exams.js';
 import { renderReportsView } from './views/reports.js';
 import { renderMonthlyView } from './views/monthly.js';
@@ -26,8 +25,8 @@ const NAV_ITEMS = [
   { id: 'recitation', label: 'التسميع والمراجعة', icon: 'bookOpen', section: 'اليوم' },
   { id: 'students', label: 'الطلاب والأبناء', icon: 'users', section: 'الدروس والمتابعة' },
   { id: 'circles', label: 'الحلقات', icon: 'layers', section: 'الدروس والمتابعة' },
-  { id: 'plans', label: 'خطط الحفظ', icon: 'target', section: 'الدروس والمتابعة' },
-  { id: 'activities', label: 'الدروس والأنشطة', icon: 'layers', section: 'الدروس والمتابعة', role: 'teacher' },
+  { id: 'planning', label: 'التخطيط', icon: 'target', section: 'الدروس والمتابعة' },
+  { id: 'executed', label: 'المنفذ', icon: 'checkSquare', section: 'الدروس والمتابعة', role: 'teacher' },
   { id: 'exams', label: 'الاختبارات', icon: 'clipboard', section: 'الدروس والمتابعة' },
   { id: 'reports', label: 'التقارير والشهادات', icon: 'barChart', section: 'المتابعة والتواصل' },
   { id: 'monthly', label: 'التقرير الشهري', icon: 'printer', section: 'المتابعة والتواصل', role: 'teacher' },
@@ -128,7 +127,7 @@ function renderShell() {
           { id: 'dashboard', label: 'الرئيسية', icon: 'home' },
           { id: 'recitation', label: 'التسميع', icon: 'bookOpen' },
           { id: 'attendance', label: 'الحضور', icon: 'checkSquare' },
-          { id: 'plans', label: 'الخطط', icon: 'target' },
+          { id: 'planning', label: 'التخطيط', icon: 'target' },
           { id: 'reports', label: 'التقارير', icon: 'barChart' },
         ]
           .map(
@@ -224,7 +223,9 @@ function renderShell() {
 }
 
 async function navigate(route, extra = {}) {
-  activeRoute = route;
+  // Old internal links keep working after the planning reorganization.
+  const aliases = { plans: 'planning', activities: 'planning' };
+  activeRoute = aliases[route] || route;
   routeExtra = extra || {};
 
   // Update active nav states & heading
@@ -266,11 +267,11 @@ async function navigate(route, extra = {}) {
       case 'recitation':
         await renderRecitationView(viewRoot, ctx);
         break;
-      case 'plans':
-        await renderPlansView(viewRoot, ctx);
+      case 'planning':
+        await renderPlanningView(viewRoot, ctx);
         break;
-      case 'activities':
-        await renderActivitiesView(viewRoot);
+      case 'executed':
+        await renderExecutedView(viewRoot, ctx);
         break;
       case 'exams':
         await renderExamsView(viewRoot, ctx);

@@ -461,6 +461,54 @@ function initSchema() {
            ON whatsapp_deliveries(idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> ''`);
   db.exec(`CREATE INDEX IF NOT EXISTS idx_whatsapp_deliveries_due
            ON whatsapp_deliveries(status, scheduled_for)`);
+
+  // التخطيط الموحد والمنفذ: مجموعة واحدة تربط الحفظ والمراجعة والدروس
+  // والأنشطة، بينما تبقى السجلات القديمة في جداولها دون نقل أو حذف.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS planning_groups (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL DEFAULT '',
+      student_id INTEGER,
+      circle_id INTEGER,
+      created_by INTEGER,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE SET NULL,
+      FOREIGN KEY (circle_id) REFERENCES circles(id) ON DELETE SET NULL,
+      FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+    );
+  `);
+  const addColumn = (table, name, definition) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
+  };
+  addColumn('plans', 'planning_group_id', 'INTEGER REFERENCES planning_groups(id) ON DELETE SET NULL');
+  addColumn('schedule_plans', 'planning_group_id', 'INTEGER REFERENCES planning_groups(id) ON DELETE SET NULL');
+  addColumn('schedule_plans', 'executed_at', 'TEXT');
+  addColumn('schedule_plans', 'updated_at', `TEXT NOT NULL DEFAULT (datetime('now'))`);
+  addColumn('notifications', 'dedupe_key', 'TEXT');
+  addColumn('notifications', 'read_at', 'TEXT');
+  db.exec(`
+    UPDATE schedule_plans
+       SET executed_at = COALESCE(executed_at, date || ' 00:00:00'),
+           updated_at = COALESCE(updated_at, created_at)
+     WHERE status = 'done';
+    UPDATE schedule_plans SET updated_at = COALESCE(updated_at, created_at);
+    UPDATE notifications SET read_at = COALESCE(read_at, created_at) WHERE is_read = 1;
+    CREATE INDEX IF NOT EXISTS idx_planning_groups_student_circle
+      ON planning_groups(student_id, circle_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_plans_planning_group ON plans(planning_group_id);
+    CREATE INDEX IF NOT EXISTS idx_schedule_plans_planning_group
+      ON schedule_plans(planning_group_id, kind, status, date);
+    CREATE INDEX IF NOT EXISTS idx_schedule_plans_execution
+      ON schedule_plans(status, kind, date DESC);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_user_dedupe
+      ON notifications(user_id, dedupe_key)
+      WHERE dedupe_key IS NOT NULL AND dedupe_key <> '';
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_read_due
+      ON notifications(user_id, is_read, send_at, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_whatsapp_deliveries_log_group
+      ON whatsapp_deliveries(recipient_phone, event_type, status, created_at DESC);
+  `);
   db.prepare(`INSERT OR IGNORE INTO notification_settings (id) VALUES (1)`).run();
 
 }
