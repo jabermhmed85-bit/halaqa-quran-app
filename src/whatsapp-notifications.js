@@ -691,7 +691,102 @@ function hashPayload(value) {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
+// انقطاع التسميع/المراجعة يُحسب من أيام المتابعة الفعلية المسجلة التي كان
+// الطالب فيها حاضرًا أو متأخرًا، من الأحدث إلى الأقدم، ويتوقف عند أول يوم
+// أُنجز فيه المطلوب. الغياب والاستئذان لا يُحتسبان يوم انقطاع ولا يقطعان
+// السلسلة، لأنهما ليسا فرصة تسميع/مراجعة داخل الحلقة.
+function computeFollowupStreaks({ asOfDate, studentIds = null, centerId = null, circleId = null } = {}) {
+  const asOf = /^\d{4}-\d{2}-\d{2}$/.test(String(asOfDate || ''))
+    ? String(asOfDate)
+    : sqliteDateTime(zonedWallClock()).slice(0, 10);
+  const params = [asOf];
+  let scope = '';
+  if (Array.isArray(studentIds)) {
+    if (!studentIds.length) return [];
+    scope += ` AND s.id IN (${studentIds.map(() => '?').join(',')})`;
+    params.push(...studentIds.map(Number));
+  }
+  if (centerId) { scope += ' AND s.center_id = ?'; params.push(Number(centerId)); }
+  if (circleId) { scope += ' AND s.circle_id = ?'; params.push(Number(circleId)); }
+  const rows = db.prepare(
+    `SELECT d.student_id, d.date, d.hifz_status, d.revision_status,
+            s.full_name, s.center_id, s.circle_id,
+            c.name AS circle_name, c.teacher_id, cen.name AS center_name
+       FROM daily_followups d
+       JOIN students s ON s.id = d.student_id
+       LEFT JOIN circles c ON c.id = d.circle_id
+       LEFT JOIN centers cen ON cen.id = d.center_id
+      WHERE d.date <= ? AND d.attendance_status IN ('present','late')${scope}
+      ORDER BY d.student_id ASC, d.date DESC, d.id DESC`
+  ).all(...params);
+  const byStudent = new Map();
+  rows.forEach((row) => {
+    if (!byStudent.has(row.student_id)) byStudent.set(row.student_id, []);
+    byStudent.get(row.student_id).push(row);
+  });
+  const alerts = [];
+  byStudent.forEach((records) => {
+    ['hifz', 'revision'].forEach((type) => {
+      let days = 0;
+      for (const record of records) {
+        if (record[`${type}_status`] === 'done') break;
+        days += 1;
+      }
+      if (!days) return;
+      const latest = records[0];
+      alerts.push({
+        student_id: latest.student_id,
+        student_name: latest.full_name,
+        center_id: latest.center_id,
+        center_name: latest.center_name || '',
+        circle_id: latest.circle_id,
+        circle_name: latest.circle_name || '',
+        teacher_id: latest.teacher_id || null,
+        type,
+        type_label: type === 'hifz' ? 'التسميع' : 'المراجعة',
+        days,
+        latest_date: latest.date,
+        as_of_date: asOf,
+      });
+    });
+  });
+  return alerts.sort((a, b) =>
+    b.days - a.days || a.student_name.localeCompare(b.student_name, 'ar') ||
+    a.type.localeCompare(b.type));
+}
+
+function runFollowupStreakAlerts(options = {}) {
+  const alerts = computeFollowupStreaks(options);
+  const created = [];
+  alerts
+    .filter((alert) => alert.days >= 1 && alert.days <= 3)
+    .forEach((alert) => {
+      const dayLabel = alert.days === 1 ? 'يوم واحد' : alert.days === 2 ? 'يومين' : 'ثلاثة أيام';
+      const title = `تنبيه انقطاع ${alert.type_label}: ${alert.student_name}`;
+      const body = `لم يُنجز الطالب ${alert.student_name} ${alert.type_label} لمدة ${dayLabel} متتالية ` +
+        `من أيام المتابعة المسجلة (آخر سجل: ${alert.latest_date})` +
+        `${alert.circle_name ? ` في حلقة ${alert.circle_name}` : ''}.`;
+      // المفتاح مرتبط بآخر سجل وعدد الأيام، فلا يتكرر التنبيه عند إعادة
+      // الفحص، ويظهر تنبيه جديد فقط عند بلوغ اليوم الثاني أو الثالث.
+      const dedupeKey = `followup-streak:${alert.student_id}:${alert.type}:${alert.days}:${alert.latest_date}`;
+      const teacherIds = alert.teacher_id
+        ? [alert.teacher_id]
+        : db.prepare(`SELECT id FROM users WHERE role = 'teacher'`).all().map((row) => row.id);
+      teacherIds.forEach((teacherId) => {
+        const id = createNotification(teacherId, title, body, 'followup', {
+          role: 'teacher',
+          eventType: 'followup_streak',
+          studentId: alert.student_id,
+          dedupeKey: `${dedupeKey}:teacher:${teacherId}`,
+        });
+        if (id) created.push({ ...alert, notification_id: id, teacher_id: teacherId });
+      });
+    });
+  return { alerts, created };
+}
+
 let schedulerStarted = false;
+let lastStreakSchedulerDate = '';
 function startNotificationScheduler() {
   if (schedulerStarted || process.env.HALAQA_DISABLE_SCHEDULER === '1') return;
   schedulerStarted = true;
@@ -704,6 +799,11 @@ function startNotificationScheduler() {
 }
 
 async function runDailyReminders(now = new Date()) {
+  const streakDate = sqliteDateTime(zonedWallClock(now)).slice(0, 10);
+  if (lastStreakSchedulerDate !== streakDate) {
+    lastStreakSchedulerDate = streakDate;
+    runFollowupStreakAlerts({ asOfDate: streakDate });
+  }
   const iso = (date) => date.toISOString().slice(0, 10);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
@@ -764,6 +864,8 @@ module.exports = {
   hashPayload,
   startNotificationScheduler,
   runDailyReminders,
+  computeFollowupStreaks,
+  runFollowupStreakAlerts,
   nextAllowedSendAt,
   zonedWallClock,
   notificationTimeZone,

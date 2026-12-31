@@ -597,6 +597,30 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_daily_followups_student_date
       ON daily_followups(student_id, date DESC);
   `);
+  // تدفق المتابعة طالبًا طالبًا: درس/نشاط اليوم يرتبطان بسجل المنفذ نفسه
+  // (schedule_plans) دون إعادة إدخال، وتبقى الحقول اختيارية للسجلات القديمة.
+  addColumn('daily_followups', 'performance_level', `TEXT DEFAULT ''`);
+  addColumn('daily_followups', 'lesson_today', 'INTEGER');
+  addColumn('daily_followups', 'activity_today', 'INTEGER');
+  addColumn('daily_followups', 'lesson_title', `TEXT DEFAULT ''`);
+  addColumn('daily_followups', 'activity_title', `TEXT DEFAULT ''`);
+  addColumn('daily_followups', 'lesson_schedule_plan_id', 'INTEGER');
+  addColumn('daily_followups', 'activity_schedule_plan_id', 'INTEGER');
+  // ملف الطالب الموسع: كل الحقول اختيارية، والسجلات القديمة تبقى كما هي.
+  addColumn('students', 'birth_date', 'TEXT');
+  addColumn('students', 'residence', `TEXT DEFAULT ''`);
+  addColumn('students', 'area', `TEXT DEFAULT ''`);
+  addColumn('students', 'student_phone', `TEXT DEFAULT ''`);
+  addColumn('students', 'school_name', `TEXT DEFAULT ''`);
+  addColumn('students', 'school_grade', `TEXT DEFAULT ''`);
+  addColumn('students', 'school_stage', `TEXT DEFAULT ''`);
+  addColumn('students', 'guardian_relation', `TEXT DEFAULT ''`);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_daily_followups_stats
+      ON daily_followups(center_id, circle_id, date, student_id);
+    CREATE INDEX IF NOT EXISTS idx_schedule_plans_circle_date_kind
+      ON schedule_plans(circle_id, date, kind, status);
+  `);
   let defaultCenter = db.prepare(`SELECT * FROM centers ORDER BY is_default DESC, id ASC LIMIT 1`).get();
   if (!defaultCenter) {
     const hasLegacy = db.prepare(

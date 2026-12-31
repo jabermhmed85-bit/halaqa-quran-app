@@ -14,12 +14,15 @@ const {
   normalizeWhatsAppPhone,
   sendWhatsAppVerificationCode,
   startNotificationScheduler,
+  computeFollowupStreaks,
+  runFollowupStreakAlerts,
   notificationTimeZone,
   whatsappProvider,
   whatsappApiConfigured,
 } = require('./whatsapp-notifications');
 
 startNotificationScheduler();
+const { resolveStatisticsPeriod, buildStatistics } = require('./statistics');
 const {
   hashPassword,
   verifyPassword,
@@ -573,7 +576,7 @@ router.put('/account/password', requireAuth, (req, res) => {
 // ==========================================
 
 router.get('/dashboard', requireAuth, (req, res) => {
-  const today = getToday();
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : getToday();
   let ids = getAccessibleStudentIds(req.user);
   const dashboardCenterId = req.query.center_id ? Number(req.query.center_id) : null;
   const dashboardCircleId = req.query.circle_id ? Number(req.query.circle_id) : null;
@@ -716,11 +719,15 @@ router.get('/dashboard', requireAuth, (req, res) => {
           ORDER BY p.date ASC, p.id ASC LIMIT 5`
       ).all(today, dashboardCenterId, dashboardCenterId, dashboardCircleId, dashboardCircleId)
     : [];
+  const followupAlerts = req.user.role === 'teacher' && ids.length
+    ? runFollowupStreakAlerts({ asOfDate: today, studentIds: ids }).alerts
+    : [];
   res.json({
     today,
     role: req.user.role,
     planningSummary,
     upcomingSchedule,
+    followupAlerts,
     center_id: dashboardCenterId,
     circle_id: dashboardCircleId,
     centers: accessibleCenterIds(req.user).length
@@ -865,8 +872,12 @@ router.get('/circles', requireAuth, (req, res) => {
 });
 
 router.post('/circles', requireAuth, requireRole('teacher'), (req, res) => {
-  const { name, level, schedule_days, schedule_time, room, description, center_id } = req.body || {};
+  const { name, level, schedule_days, schedule_time, room, description, center_id, teacher_id } = req.body || {};
   if (!name) return res.status(400).json({ error: 'اسم الحلقة مطلوب' });
+  const teacherId = teacher_id ? Number(teacher_id) : req.user.id;
+  if (!db.prepare(`SELECT id FROM users WHERE id = ? AND role = 'teacher'`).get(teacherId)) {
+    return res.status(400).json({ error: 'المعلم المحدد غير صحيح' });
+  }
   const resolved = resolveCenterCircle(center_id, null);
   if (resolved.error) return res.status(400).json({ error: resolved.error });
   const center = resolved.center || ensureDefaultCenter(req.user.id);
@@ -878,29 +889,33 @@ router.post('/circles', requireAuth, requireRole('teacher'), (req, res) => {
     .run(
       String(name).trim(),
       level || 'متوسط',
-      req.user.id,
+      teacherId,
       schedule_days || 'الأحد، الثلاثاء، الخميس',
       schedule_time || 'بعد العصر',
       room || 'القاعة الرئيسية',
       description || '',
       center.id
     );
-  const created = db.prepare(`SELECT c.*, cen.name AS center_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id WHERE c.id = ?`).get(Number(result.lastInsertRowid));
+  const created = db.prepare(`SELECT c.*, cen.name AS center_name, u.name AS teacher_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id LEFT JOIN users u ON u.id = c.teacher_id WHERE c.id = ?`).get(Number(result.lastInsertRowid));
   res.status(201).json(created);
 });
 
 router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
-  const { name, level, schedule_days, schedule_time, room, description, center_id } = req.body || {};
+  const { name, level, schedule_days, schedule_time, room, description, center_id, teacher_id } = req.body || {};
   const existing = db.prepare(`SELECT * FROM circles WHERE id = ?`).get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'الحلقة غير موجودة' });
   const resolved = resolveCenterCircle(center_id ?? existing.center_id, null);
   if (resolved.error) return res.status(400).json({ error: resolved.error });
   const center = resolved.center || ensureDefaultCenter(req.user.id);
+  const teacherId = teacher_id === undefined ? existing.teacher_id : (teacher_id ? Number(teacher_id) : null);
+  if (teacherId && !db.prepare(`SELECT id FROM users WHERE id = ? AND role = 'teacher'`).get(teacherId)) {
+    return res.status(400).json({ error: 'المعلم المحدد غير صحيح' });
+  }
   db.exec('BEGIN');
   try {
   db.prepare(
     `UPDATE circles
-     SET name = ?, level = ?, schedule_days = ?, schedule_time = ?, room = ?, description = ?, center_id = ?
+     SET name = ?, level = ?, schedule_days = ?, schedule_time = ?, room = ?, description = ?, center_id = ?, teacher_id = ?
      WHERE id = ?`
   ).run(
     name ?? existing.name,
@@ -910,6 +925,7 @@ router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
     room ?? existing.room,
     description ?? existing.description,
     center.id,
+    teacherId,
     req.params.id
   );
   // Keep dependent records in the same center without changing their history.
@@ -922,7 +938,7 @@ router.put('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
     db.exec('ROLLBACK');
     throw error;
   }
-  res.json(db.prepare(`SELECT c.*, cen.name AS center_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id WHERE c.id = ?`).get(req.params.id));
+  res.json(db.prepare(`SELECT c.*, cen.name AS center_name, u.name AS teacher_name FROM circles c LEFT JOIN centers cen ON cen.id = c.center_id LEFT JOIN users u ON u.id = c.teacher_id WHERE c.id = ?`).get(req.params.id));
 });
 
 router.delete('/circles/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -992,6 +1008,68 @@ router.get('/contacts', requireAuth, (req, res) => {
 // STUDENTS (الطلاب)
 // ==========================================
 
+function calculateAge(birthDate, fallbackAge = null, asOf = new Date()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(birthDate || ''))) {
+    return fallbackAge === null || fallbackAge === undefined ? null : Number(fallbackAge);
+  }
+  const birth = new Date(`${birthDate}T00:00:00Z`);
+  if (Number.isNaN(birth.getTime()) || birth > asOf) return null;
+  let age = asOf.getUTCFullYear() - birth.getUTCFullYear();
+  const monthDiff = asOf.getUTCMonth() - birth.getUTCMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && asOf.getUTCDate() < birth.getUTCDate())) age -= 1;
+  return age;
+}
+
+function studentProfile(row) {
+  if (!row) return row;
+  return {
+    ...row,
+    age: calculateAge(row.birth_date, row.age),
+    calculated_age: calculateAge(row.birth_date, null),
+    teacher_name: row.teacher_name || '',
+    joined_at: row.joined_at || '',
+  };
+}
+
+function studentSelectSql(where = 's.id = ?') {
+  return `SELECT s.*, c.name AS circle_name, cen.name AS center_name,
+                 c.teacher_id AS teacher_id, t.name AS teacher_name,
+                 u.name AS parent_account_name
+            FROM students s
+            LEFT JOIN circles c ON c.id = s.circle_id
+            LEFT JOIN centers cen ON cen.id = s.center_id
+            LEFT JOIN users t ON t.id = c.teacher_id
+            LEFT JOIN users u ON u.id = s.parent_id
+           WHERE ${where}`;
+}
+
+function normalizeStudentProfileInput(body = {}, existing = {}) {
+  const text = (name) => body[name] !== undefined
+    ? String(body[name] || '').trim() : String(existing[name] || '').trim();
+  const birthDate = body.birth_date !== undefined
+    ? String(body.birth_date || '').trim() : (existing.birth_date || null);
+  if (birthDate && (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || calculateAge(birthDate, null) === null)) {
+    return { error: 'تاريخ ميلاد الطالب غير صحيح' };
+  }
+  const joinedAt = body.joined_at !== undefined
+    ? String(body.joined_at || '').trim() : (existing.joined_at || getToday());
+  if (joinedAt && !/^\d{4}-\d{2}-\d{2}$/.test(joinedAt)) {
+    return { error: 'تاريخ الالتحاق غير صحيح' };
+  }
+  return {
+    birth_date: birthDate || null,
+    age: calculateAge(birthDate, body.age !== undefined && body.age !== '' ? Number(body.age) : existing.age ?? 12),
+    residence: text('residence'),
+    area: text('area'),
+    student_phone: text('student_phone'),
+    school_name: text('school_name'),
+    school_grade: text('school_grade'),
+    school_stage: text('school_stage'),
+    guardian_relation: text('guardian_relation'),
+    joined_at: joinedAt || getToday(),
+  };
+}
+
 router.get('/students', requireAuth, (req, res) => {
   const ids = getAccessibleStudentIds(req.user);
   const { sql: idsSql, params: idsParams } = inClause(ids);
@@ -1020,6 +1098,7 @@ router.get('/students', requireAuth, (req, res) => {
   const rows = db
     .prepare(
       `SELECT s.*, c.name AS circle_name, cen.name AS center_name, u.name AS parent_account_name,
+              c.teacher_id AS teacher_id, t.name AS teacher_name,
               (SELECT COUNT(*) FROM recitations r WHERE r.student_id = s.id) AS recitation_count,
               (SELECT ROUND(AVG(r.score)) FROM recitations r WHERE r.student_id = s.id) AS avg_score,
               (SELECT COUNT(*) FROM attendance a WHERE a.student_id = s.id AND a.status IN ('present', 'late')) AS attended_days,
@@ -1028,12 +1107,13 @@ router.get('/students', requireAuth, (req, res) => {
        LEFT JOIN circles c ON c.id = s.circle_id
        LEFT JOIN centers cen ON cen.id = s.center_id
        LEFT JOIN users u ON u.id = s.parent_id
+       LEFT JOIN users t ON t.id = c.teacher_id
        WHERE ${where}
        ORDER BY s.points DESC, s.full_name ASC`
     )
     .all(...params);
 
-  res.json(rows);
+  res.json(rows.map(studentProfile));
 });
 
 router.get('/students/:id', requireAuth, (req, res) => {
@@ -1042,15 +1122,19 @@ router.get('/students/:id', requireAuth, (req, res) => {
   if (!allowed.includes(studentId)) {
     return res.status(403).json({ error: 'غير مصرح بعرض بيانات هذا الطالب' });
   }
-  const student = db
+  const studentRow = db
     .prepare(
-      `SELECT s.*, c.name AS circle_name, cen.name AS center_name, c.schedule_days, c.schedule_time
+      `SELECT s.*, c.name AS circle_name, cen.name AS center_name, c.schedule_days, c.schedule_time,
+              c.teacher_id AS teacher_id, t.name AS teacher_name, u.name AS parent_account_name
        FROM students s
        LEFT JOIN circles c ON c.id = s.circle_id
        LEFT JOIN centers cen ON cen.id = s.center_id
+       LEFT JOIN users t ON t.id = c.teacher_id
+       LEFT JOIN users u ON u.id = s.parent_id
        WHERE s.id = ?`
     )
     .get(studentId);
+  const student = studentProfile(studentRow);
   if (!student) return res.status(404).json({ error: 'الطالب غير موجود' });
 
   const recitations = db
@@ -1079,86 +1163,81 @@ router.get('/students/:id', requireAuth, (req, res) => {
 });
 
 router.post('/students', requireAuth, requireRole('teacher'), (req, res) => {
+  const b = req.body || {};
   const {
-    full_name,
-    age,
-    level,
-    circle_id,
-    center_id,
-    parent_id,
-    user_id,
-    guardian_name,
-    guardian_phone,
-    total_juz_memorized,
-    current_surah,
-    current_ayah,
-    notes,
-  } = req.body || {};
-  if (!full_name) return res.status(400).json({ error: 'اسم الطالب مطلوب' });
+    full_name, level, circle_id, center_id, parent_id, user_id,
+    guardian_name, guardian_phone, total_juz_memorized,
+    current_surah, current_ayah, notes,
+  } = b;
+  if (!String(full_name || '').trim()) return res.status(400).json({ error: 'اسم الطالب مطلوب' });
+  const profile = normalizeStudentProfileInput(b);
+  if (profile.error) return res.status(400).json({ error: profile.error });
   const resolved = resolveCenterCircle(center_id, circle_id);
   if (resolved.error) return res.status(400).json({ error: resolved.error });
   const center = resolved.center || ensureDefaultCenter(req.user.id);
-  const result = db
-    .prepare(
-      `INSERT INTO students (
-        full_name, age, level, circle_id, center_id, parent_id, user_id, guardian_name, guardian_phone,
-        total_juz_memorized, current_surah, current_ayah, notes, joined_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      String(full_name).trim(),
-      Number(age) || 12,
-      level || 'مبتدئ',
-      circle_id ? Number(circle_id) : null,
-      center.id,
-      parent_id ? Number(parent_id) : null,
-      user_id ? Number(user_id) : null,
-      guardian_name || '',
-      guardian_phone || '',
-      Number(total_juz_memorized) || 0,
-      current_surah || 'سورة الفاتحة',
-      Number(current_ayah) || 1,
-      notes || '',
-      getToday()
-    );
-  const created = db
-    .prepare(`SELECT s.*, c.name AS circle_name, cen.name AS center_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id LEFT JOIN centers cen ON cen.id = s.center_id WHERE s.id = ?`)
-    .get(Number(result.lastInsertRowid));
-  res.status(201).json(created);
+  const result = db.prepare(
+    `INSERT INTO students (
+      full_name, age, birth_date, residence, area, student_phone,
+      school_name, school_grade, school_stage, level, circle_id, center_id,
+      parent_id, user_id, guardian_name, guardian_phone, guardian_relation,
+      total_juz_memorized, current_surah, current_ayah, notes, joined_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    String(full_name).trim(), profile.age, profile.birth_date, profile.residence,
+    profile.area, profile.student_phone, profile.school_name, profile.school_grade,
+    profile.school_stage, level || 'مبتدئ', circle_id ? Number(circle_id) : null,
+    center.id, parent_id ? Number(parent_id) : null, user_id ? Number(user_id) : null,
+    String(guardian_name || '').trim(), String(guardian_phone || '').trim(),
+    profile.guardian_relation, Number(total_juz_memorized) || 0,
+    current_surah || 'سورة الفاتحة', Number(current_ayah) || 1, notes || '',
+    profile.joined_at
+  );
+  const created = db.prepare(studentSelectSql()).get(Number(result.lastInsertRowid));
+  res.status(201).json(studentProfile(created));
 });
 
 router.put('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
   const existing = db.prepare(`SELECT * FROM students WHERE id = ?`).get(req.params.id);
   if (!existing) return res.status(404).json({ error: 'الطالب غير موجود' });
   const b = req.body || {};
-  const nextCircleId = b.circle_id !== undefined ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id;
+  if (b.full_name !== undefined && !String(b.full_name).trim()) {
+    return res.status(400).json({ error: 'اسم الطالب مطلوب' });
+  }
+  const profile = normalizeStudentProfileInput(b, existing);
+  if (profile.error) return res.status(400).json({ error: profile.error });
+  const nextCircleId = b.circle_id !== undefined
+    ? (b.circle_id ? Number(b.circle_id) : null) : existing.circle_id;
   const resolved = resolveCenterCircle(b.center_id ?? existing.center_id, nextCircleId);
   if (resolved.error) return res.status(400).json({ error: resolved.error });
   const center = resolved.center || ensureDefaultCenter(req.user.id);
   db.prepare(
     `UPDATE students
-     SET full_name = ?, age = ?, level = ?, circle_id = ?, center_id = ?, parent_id = ?, user_id = ?,
-         guardian_name = ?, guardian_phone = ?, total_juz_memorized = ?,
-         current_surah = ?, current_ayah = ?, points = ?, notes = ?
+     SET full_name = ?, age = ?, birth_date = ?, residence = ?, area = ?,
+         student_phone = ?, school_name = ?, school_grade = ?, school_stage = ?,
+         level = ?, circle_id = ?, center_id = ?, parent_id = ?, user_id = ?,
+         guardian_name = ?, guardian_phone = ?, guardian_relation = ?,
+         total_juz_memorized = ?, current_surah = ?, current_ayah = ?,
+         points = ?, notes = ?, joined_at = ?
      WHERE id = ?`
   ).run(
-    b.full_name ?? existing.full_name,
-    b.age !== undefined ? Number(b.age) : existing.age,
-    b.level ?? existing.level,
-    nextCircleId,
-    center.id,
+    b.full_name !== undefined ? String(b.full_name).trim() : existing.full_name,
+    profile.age, profile.birth_date, profile.residence, profile.area,
+    profile.student_phone, profile.school_name, profile.school_grade,
+    profile.school_stage, b.level ?? existing.level, nextCircleId, center.id,
     b.parent_id !== undefined ? (b.parent_id ? Number(b.parent_id) : null) : existing.parent_id,
     b.user_id !== undefined ? (b.user_id ? Number(b.user_id) : null) : existing.user_id,
-    b.guardian_name ?? existing.guardian_name,
-    b.guardian_phone ?? existing.guardian_phone,
+    b.guardian_name !== undefined ? String(b.guardian_name || '').trim() : existing.guardian_name,
+    b.guardian_phone !== undefined ? String(b.guardian_phone || '').trim() : existing.guardian_phone,
+    profile.guardian_relation,
     b.total_juz_memorized !== undefined ? Number(b.total_juz_memorized) : existing.total_juz_memorized,
     b.current_surah ?? existing.current_surah,
     b.current_ayah !== undefined ? Number(b.current_ayah) : existing.current_ayah,
     b.points !== undefined ? Number(b.points) : existing.points,
     b.notes ?? existing.notes,
+    profile.joined_at,
     req.params.id
   );
-  res.json(db.prepare(`SELECT s.*, c.name AS circle_name, cen.name AS center_name FROM students s LEFT JOIN circles c ON c.id = s.circle_id LEFT JOIN centers cen ON cen.id = s.center_id WHERE s.id = ?`).get(req.params.id));
+  res.json(studentProfile(db.prepare(studentSelectSql()).get(req.params.id)));
 });
 
 router.delete('/students/:id', requireAuth, requireRole('teacher'), (req, res) => {
@@ -1444,6 +1523,41 @@ function validateDailyPart(part, label) {
   return '';
 }
 
+function normalizeDailySchedule(input = {}, attendanceStatus = '') {
+  const source = input.today_schedule || input.schedule || {};
+  const one = (kind) => {
+    const raw = source[kind] || {};
+    const exists = ['present', 'late'].includes(attendanceStatus) &&
+      (raw.exists === true || raw.exists === 1 || raw.exists === '1' ||
+       input[`${kind}_today`] === true || input[`${kind}_today`] === 1);
+    return {
+      exists,
+      title: exists ? String(raw.title || input[`${kind}_title`] || '').trim() : '',
+      schedule_plan_id: exists && (raw.schedule_plan_id || input[`${kind}_schedule_plan_id`])
+        ? Number(raw.schedule_plan_id || input[`${kind}_schedule_plan_id`]) : null,
+    };
+  };
+  return { lesson: one('lesson'), activity: one('activity') };
+}
+
+function dailyScheduleFromRow(row) {
+  if (!row) return normalizeDailySchedule();
+  return {
+    lesson: {
+      exists: row.lesson_today === null || row.lesson_today === undefined
+        ? false : Boolean(row.lesson_today),
+      title: row.lesson_title || '',
+      schedule_plan_id: row.lesson_schedule_plan_id || null,
+    },
+    activity: {
+      exists: row.activity_today === null || row.activity_today === undefined
+        ? false : Boolean(row.activity_today),
+      title: row.activity_title || '',
+      schedule_plan_id: row.activity_schedule_plan_id || null,
+    },
+  };
+}
+
 function saveDailyFollowup(input, user, options = {}) {
   const studentId = Number(input.student_id);
   const date = String(input.date || getToday());
@@ -1467,10 +1581,44 @@ function saveDailyFollowup(input, user, options = {}) {
   if (attendanceStatus && !DAILY_ATTENDANCE_LABELS[attendanceStatus]) {
     return { error: 'حالة الحضور غير صحيحة', status: 400 };
   }
-  const hifz = normalizeDailyPart(input.hifz || {});
-  const revision = normalizeDailyPart(input.revision || {});
+  const attended = ['present', 'late'].includes(attendanceStatus);
+  const notAttended = ['absent', 'excused'].includes(attendanceStatus);
+  // الغائب والمستأذن يُحفظان مباشرة؛ أي تفاصيل تسميع/مراجعة مرسلة معهما
+  // لا تُطلب ولا تُحفظ، حتى لا تظهر في السجل أو الإحصائيات أو الإشعار.
+  const hifz = notAttended ? normalizeDailyPart() : normalizeDailyPart(input.hifz || {});
+  const revision = notAttended ? normalizeDailyPart() : normalizeDailyPart(input.revision || {});
+  if (attended && (!hifz.status || !revision.status)) {
+    return { error: 'حدد هل سمّع وهل راجع قبل حفظ متابعة الحاضر أو المتأخر', status: 400 };
+  }
   const partError = validateDailyPart(hifz, 'الحفظ') || validateDailyPart(revision, 'المراجعة');
   if (partError) return { error: partError, status: 400 };
+  const schedule = normalizeDailySchedule(input, attendanceStatus);
+  for (const kind of ['lesson', 'activity']) {
+    const item = schedule[kind];
+    if (!item.exists) continue;
+    if (item.schedule_plan_id) {
+      const plan = db.prepare(`SELECT * FROM schedule_plans WHERE id = ?`).get(item.schedule_plan_id);
+      if (!plan || plan.kind !== kind || plan.date !== date ||
+          (plan.circle_id && circleId && Number(plan.circle_id) !== Number(circleId))) {
+        return { error: kind === 'lesson' ? 'درس اليوم المختار غير صحيح' : 'نشاط اليوم المختار غير صحيح', status: 400 };
+      }
+      item.title = plan.title;
+    } else if (!item.title) {
+      return { error: kind === 'lesson' ? 'اكتب اسم درس اليوم أو اختره من التخطيط' : 'اكتب اسم نشاط اليوم أو اختره من التخطيط', status: 400 };
+    } else if (circleId) {
+      const plan = db.prepare(
+        `SELECT * FROM schedule_plans
+          WHERE circle_id = ? AND date = ? AND kind = ? AND title = ?
+          ORDER BY id ASC LIMIT 1`
+      ).get(circleId, date, kind, item.title);
+      if (plan) item.schedule_plan_id = plan.id;
+    }
+  }
+  const performanceLevel = attended
+    ? (DAILY_GRADE_LABELS[input.performance_level] ? input.performance_level
+      : hifz.status === 'done' ? hifz.grade
+        : revision.status === 'done' ? revision.grade : '')
+    : '';
   const record = {
     student_id: studentId,
     circle_id: circleId || null,
@@ -1481,6 +1629,8 @@ function saveDailyFollowup(input, user, options = {}) {
     absence_reason: String(input.absence_reason || input.reason || '').trim(),
     hifz,
     revision,
+    performance_level: performanceLevel,
+    schedule,
     notes: String(input.notes || '').trim(),
   };
   if (!record.attendance_status && !hifz.status && !revision.status && !record.notes) {
@@ -1495,6 +1645,8 @@ function saveDailyFollowup(input, user, options = {}) {
     absence_reason: row.absence_reason || '',
     hifz: dailyPartFromRow(row, 'hifz'),
     revision: dailyPartFromRow(row, 'revision'),
+    performance_level: row.performance_level || '',
+    schedule: dailyScheduleFromRow(row),
     notes: row.notes || '',
   } : null;
   const nextComparable = {
@@ -1503,10 +1655,24 @@ function saveDailyFollowup(input, user, options = {}) {
     absence_reason: record.absence_reason,
     hifz,
     revision,
+    performance_level: performanceLevel,
+    schedule,
     notes: record.notes,
   };
   const changed = !existing || hashPayload(comparable(existing)) !== hashPayload(nextComparable);
-  if (!changed) return { ok: true, duplicate: true, changed: false, followup: existing };
+  if (!changed) {
+    return { ok: true, duplicate: true, changed: false, notified: false, notifications: [], followup: existing };
+  }
+  // التصحيح غير الجوهري (ملاحظة/سبب/نص حضور فقط) يُحفظ دون إشعار جديد.
+  const substantive = (value) => value ? {
+    attendance_status: value.attendance_status,
+    hifz: value.hifz,
+    revision: value.revision,
+    performance_level: value.performance_level,
+    schedule: value.schedule,
+  } : null;
+  const substantiveChanged = !existing ||
+    hashPayload(substantive(comparable(existing))) !== hashPayload(substantive(nextComparable));
 
   const pointsAwarded =
     (attendanceStatus === 'present' ? 2 : 0) +
@@ -1580,6 +1746,36 @@ function saveDailyFollowup(input, user, options = {}) {
     syncRecitation(revision, 'revision', input.revision?.type === 'revision_far'
       ? 'revision_far' : 'revision_near');
 
+    // تأكيد درس/نشاط اليوم يحدّث سجل المنفذ نفسه؛ والعنوان الجديد يُنشأ
+    // مرة واحدة للحلقة واليوم، فلا يتكرر مع كل طالب.
+    for (const kind of ['lesson', 'activity']) {
+      const item = schedule[kind];
+      if (!item.exists) continue;
+      if (item.schedule_plan_id) {
+        db.prepare(
+          `UPDATE schedule_plans
+              SET status = 'done', executed_at = COALESCE(executed_at, ?),
+                  center_id = COALESCE(center_id, ?), updated_at = datetime('now')
+            WHERE id = ?`
+        ).run(`${date} 00:00:00`, centerId, item.schedule_plan_id);
+      } else {
+        const circle = record.circle_id
+          ? db.prepare(`SELECT * FROM circles WHERE id = ?`).get(record.circle_id) : null;
+        const targetCount = record.circle_id
+          ? db.prepare(`SELECT COUNT(*) AS cnt FROM students WHERE circle_id = ?`).get(record.circle_id).cnt
+          : null;
+        const result = db.prepare(
+          `INSERT INTO schedule_plans
+             (kind, circle_id, center_id, title, date, place, target_count,
+              participants_count, status, notes, executed_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 'done', ?, ?, datetime('now'))`
+        ).run(kind, record.circle_id, centerId, item.title, date,
+          circle?.room || 'الحلقة', targetCount,
+          'سُجل من المتابعة اليومية', `${date} 00:00:00`);
+        item.schedule_plan_id = Number(result.lastInsertRowid);
+      }
+    }
+
     const partValues = (part, prefix) => [
       part.status || null,
       part.status === 'done' ? (part.amount || `${part.surah_name} (${part.ayah_from}-${part.ayah_to})`) : part.amount,
@@ -1601,6 +1797,9 @@ function saveDailyFollowup(input, user, options = {}) {
          revision_surah_name = ?, revision_juz = ?, revision_position = ?,
          revision_ayah_from = ?, revision_ayah_to = ?, revision_grade = ?,
          revision_score = ?, revision_recitation_id = ?,
+         performance_level = ?, lesson_today = ?, activity_today = ?,
+         lesson_title = ?, activity_title = ?,
+         lesson_schedule_plan_id = ?, activity_schedule_plan_id = ?,
          notes = ?, points_awarded = ?, recorded_by = ?, updated_at = datetime('now')
        WHERE id = ?`
     ).run(
@@ -1608,6 +1807,11 @@ function saveDailyFollowup(input, user, options = {}) {
       record.absence_reason,
       ...partValues(hifz, 'hifz'),
       ...partValues(revision, 'revision'),
+      performanceLevel,
+      attended ? (schedule.lesson.exists ? 1 : 0) : null,
+      attended ? (schedule.activity.exists ? 1 : 0) : null,
+      schedule.lesson.title, schedule.activity.title,
+      schedule.lesson.schedule_plan_id, schedule.activity.schedule_plan_id,
       record.notes, pointsAwarded, user.id, followupId
     );
 
@@ -1633,7 +1837,9 @@ function saveDailyFollowup(input, user, options = {}) {
   }
 
   const followup = db.prepare(`SELECT * FROM daily_followups WHERE id = ?`).get(followupId);
-  if (options.notify !== false) {
+  let notificationDeliveries = [];
+  // لا إشعار إلا بعد نجاح COMMIT أعلاه، ولا إعادة إشعار لتصحيح غير جوهري.
+  if (options.notify !== false && substantiveChanged) {
     const amount = (part) => part.amount ||
       (part.surah_name ? `${part.surah_name} (${part.ayah_from}-${part.ayah_to})` : '—');
     const lines = [];
@@ -1652,11 +1858,18 @@ function saveDailyFollowup(input, user, options = {}) {
         ? `- المراجعة: راجع.\n- مقدار المراجعة: ${amount(revision)}${revision.juz ? `، الجزء ${revision.juz}` : ''}.`
         : '- المراجعة: لم يراجع.');
     }
+    if (performanceLevel) lines.push(`- مستوى الأداء: ${DAILY_GRADE_LABELS[performanceLevel]}.`);
+    if (attended) {
+      lines.push(schedule.lesson.exists
+        ? `- درس اليوم: ${schedule.lesson.title}.` : '- درس اليوم: لا يوجد.');
+      lines.push(schedule.activity.exists
+        ? `- نشاط اليوم: ${schedule.activity.title}.` : '- نشاط اليوم: لا يوجد.');
+    }
     if (record.notes) lines.push(`- ملاحظات المعلم: ${record.notes}`);
     lines.push(`- المركز: ${student.center_name || '—'}.`);
     lines.push(`- الحلقة: ${student.circle_name || '—'}.`);
     lines.push(`- التاريخ: ${date}.`);
-    const version = hashPayload(nextComparable).slice(0, 16);
+    const version = hashPayload(substantive(nextComparable)).slice(0, 16);
     const dedupeKey = `daily-followup:${studentId}:${date}:${version}`;
     notifyParent(
       studentId,
@@ -1687,8 +1900,23 @@ function saveDailyFollowup(input, user, options = {}) {
             eventType: 'repeated_absence', studentId, excludeUserId: user.id });
       }
     }
+    notificationDeliveries = db.prepare(
+      `SELECT id, recipient_role, status, error_message, provider_message_id,
+              attempt_count, created_at, updated_at
+         FROM whatsapp_deliveries
+        WHERE student_id = ? AND idempotency_key LIKE ?
+        ORDER BY id ASC`
+    ).all(studentId, `%${dedupeKey}%`);
   }
-  return { ok: true, changed: true, correction: Boolean(existing), followup };
+  return {
+    ok: true,
+    changed: true,
+    correction: Boolean(existing && substantiveChanged),
+    substantive_changed: substantiveChanged,
+    notified: notificationDeliveries.length > 0,
+    notifications: notificationDeliveries,
+    followup,
+  };
 }
 
 function dailyFollowupPayload(row) {
@@ -1697,6 +1925,7 @@ function dailyFollowupPayload(row) {
     ...row,
     hifz: dailyPartFromRow(row, 'hifz'),
     revision: dailyPartFromRow(row, 'revision'),
+    today_schedule: dailyScheduleFromRow(row),
   };
 }
 
@@ -1719,9 +1948,11 @@ router.get('/daily-followup', requireAuth, (req, res) => {
         AND (? IS NULL OR s.center_id = ?)
       ORDER BY cen.id ASC, c.id ASC, s.id ASC`
   ).all(date, ...idsParams, circleId, circleId, centerId, centerId);
-  const followups = db.prepare(
-    `SELECT * FROM daily_followups WHERE date = ? AND student_id IN ${idsSql}`
-  ).all(date, ...idsParams);
+  const studentIds = students.map((student) => student.id);
+  const selected = inClause(studentIds);
+  const followups = studentIds.length ? db.prepare(
+    `SELECT * FROM daily_followups WHERE date = ? AND student_id IN ${selected.sql}`
+  ).all(date, ...selected.params) : [];
   const byStudent = new Map(followups.map((row) => [row.student_id, dailyFollowupPayload(row)]));
   const plans = db.prepare(
     `SELECT * FROM plans WHERE student_id IN ${idsSql} AND status = 'active'
@@ -1741,10 +1972,25 @@ router.get('/daily-followup', requireAuth, (req, res) => {
     : (circle?.center_id
       ? db.prepare(`SELECT * FROM centers WHERE id = ?`).get(circle.center_id)
       : null);
+  const todaySchedule = circleId ? db.prepare(
+    `SELECT p.*, c.name AS circle_name, cen.name AS center_name
+       FROM schedule_plans p
+       LEFT JOIN circles c ON c.id = p.circle_id
+       LEFT JOIN centers cen ON cen.id = p.center_id
+      WHERE p.date = ? AND (p.circle_id = ? OR p.circle_id IS NULL)
+        AND (? IS NULL OR p.center_id = ? OR p.center_id IS NULL)
+      ORDER BY CASE p.kind WHEN 'lesson' THEN 0 ELSE 1 END, p.id ASC`
+  ).all(date, circleId, centerId, centerId) : [];
+  // فتح المتابعة يفحص الانقطاع أيضًا؛ dedupe يمنع تكرار التنبيه نفسه.
+  const streakResult = req.user.role === 'teacher' && studentIds.length
+    ? runFollowupStreakAlerts({ asOfDate: date, studentIds })
+    : { alerts: computeFollowupStreaks({ asOfDate: date, studentIds }), created: [] };
   res.json({
     date,
     center,
     circle,
+    today_schedule: todaySchedule,
+    streak_alerts: streakResult.alerts,
     students: students.map((student) => ({
       ...student,
       followup: byStudent.get(student.id) || null,
@@ -1753,6 +1999,7 @@ router.get('/daily-followup', requireAuth, (req, res) => {
     summary: {
       total: students.length,
       recorded: followups.length,
+      remaining: Math.max(0, students.length - followups.length),
       present: followups.filter((row) => row.attendance_status === 'present').length,
       absent: followups.filter((row) => row.attendance_status === 'absent').length,
       late: followups.filter((row) => row.attendance_status === 'late').length,
@@ -1781,6 +2028,9 @@ router.post('/daily-followup/bulk', requireAuth, requireRole('teacher'), (req, r
       changed: result.changed,
       duplicate: Boolean(result.duplicate),
       correction: Boolean(result.correction),
+      substantive_changed: Boolean(result.substantive_changed),
+      notified: Boolean(result.notified),
+      notifications: result.notifications || [],
       followup: dailyFollowupPayload(result.followup),
     });
   });
@@ -1807,7 +2057,27 @@ router.put('/daily-followup/:id', requireAuth, requireRole('teacher'), (req, res
     date: req.body?.date || existing.date,
   }, req.user);
   if (result.error) return res.status(result.status || 400).json({ error: result.error });
-  res.json({ ok: true, changed: result.changed, followup: dailyFollowupPayload(result.followup) });
+  res.json({
+    ok: true,
+    changed: result.changed,
+    correction: Boolean(result.correction),
+    substantive_changed: Boolean(result.substantive_changed),
+    notified: Boolean(result.notified),
+    notifications: result.notifications || [],
+    followup: dailyFollowupPayload(result.followup),
+  });
+});
+
+router.post('/daily-followup/streak-alerts/check', requireAuth, requireRole('teacher'), (req, res) => {
+  const date = String(req.body?.date || getToday());
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: 'التاريخ غير صحيح' });
+  const result = runFollowupStreakAlerts({
+    asOfDate: date,
+    centerId: req.body?.center_id ? Number(req.body.center_id) : null,
+    circleId: req.body?.circle_id ? Number(req.body.circle_id) : null,
+    studentIds: req.body?.student_id ? [Number(req.body.student_id)] : null,
+  });
+  res.json({ ok: true, date, alerts: result.alerts, created: result.created });
 });
 
 router.get('/students/:id/followup-history', requireAuth, (req, res) => {
@@ -3075,6 +3345,31 @@ router.delete('/certificates/:id', requireAuth, requireRole('teacher'), (req, re
 // REPORTS & ANALYTICS (التقارير والإحصائيات)
 // ==========================================
 
+function statisticsHandler(req, res) {
+  const centerId = req.query.center_id ? Number(req.query.center_id) : null;
+  const circleId = req.query.circle_id ? Number(req.query.circle_id) : null;
+  const studentId = req.query.student_id ? Number(req.query.student_id) : null;
+  const ids = getAccessibleStudentIds(req.user);
+  if (studentId && !ids.includes(studentId)) {
+    return res.status(403).json({ error: 'غير مصرح بعرض إحصائيات هذا الطالب' });
+  }
+  const period = resolveStatisticsPeriod(req.query, getToday());
+  const result = buildStatistics({
+    studentIds: ids, centerId, circleId, studentId, period,
+  });
+  if (studentId && result.detail) {
+    result.detail.streak_alerts = computeFollowupStreaks({
+      asOfDate: period.to, studentIds: [studentId],
+    });
+  }
+  result.streak_alerts = computeFollowupStreaks({
+    asOfDate: period.to,
+    studentIds: result.students.map((student) => student.id),
+  });
+  res.json(result);
+}
+
+router.get('/statistics', requireAuth, statisticsHandler);
 router.get('/reports/overview', requireAuth, (req, res) => {
   let ids = getAccessibleStudentIds(req.user);
   const reportCenterId = req.query.center_id ? Number(req.query.center_id) : null;
