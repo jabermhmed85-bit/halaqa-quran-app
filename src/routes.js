@@ -138,6 +138,58 @@ function notifyParent(studentId, title, body, category, options = {}) {
   }
 }
 
+const IMPORTANT_NOTIFICATION_CATEGORIES = [
+  'attendance', 'followup', 'recitation', 'review', 'exam', 'certificate',
+  'message', 'plan', 'activity', 'report', 'admin',
+];
+
+function notificationGroupKey(row) {
+  return hashPayload({
+    title: row.title,
+    body: row.body,
+    category: row.category,
+    sourceType: row.source_type || '',
+    sourceId: row.source_id || null,
+  }).slice(0, 24);
+}
+
+// Historical duplicates stay in the database, but are presented once with a
+// count. New duplicates are prevented by the unique dedupe key.
+function groupNotifications(rows) {
+  const groups = new Map();
+  rows.forEach((row) => {
+    const key = notificationGroupKey(row);
+    const existing = groups.get(key);
+    if (!existing) {
+      groups.set(key, {
+        ...row,
+        group_key: key,
+        duplicate_count: 1,
+        duplicate_ids: [row.id],
+        is_important: IMPORTANT_NOTIFICATION_CATEGORIES.includes(row.category),
+      });
+      return;
+    }
+    existing.duplicate_count += 1;
+    existing.duplicate_ids.push(row.id);
+    // A group is unread only while at least one copy is unread. Reading the
+    // displayed item marks every historical copy read (see read endpoint).
+    existing.is_read = existing.is_read && row.is_read ? 1 : 0;
+    if (row.is_read && !existing.read_at) existing.read_at = row.read_at;
+  });
+  return [...groups.values()];
+}
+
+function unreadNotificationCount(userId) {
+  const rows = db.prepare(
+    `SELECT * FROM notifications
+      WHERE user_id = ? AND is_read = 0 AND send_at <= datetime('now')
+        AND category IN (${IMPORTANT_NOTIFICATION_CATEGORIES.map(() => '?').join(',')})
+      ORDER BY created_at DESC, id DESC`
+  ).all(userId, ...IMPORTANT_NOTIFICATION_CATEGORIES);
+  return groupNotifications(rows).length;
+}
+
 // ==========================================
 // AUTH ROUTES
 // ==========================================
@@ -218,9 +270,7 @@ router.post('/auth/logout', requireAuth, (req, res) => {
 });
 
 router.get('/auth/me', requireAuth, (req, res) => {
-  const unreadNotifications = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
-    .get(req.user.id).cnt;
+  const unreadNotifications = unreadNotificationCount(req.user.id);
   res.json({
     user: req.user,
     unreadNotifications,
@@ -548,12 +598,33 @@ router.get('/dashboard', requireAuth, (req, res) => {
     )
     .all(...idsParams);
 
-  const unreadNotifications = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND is_read = 0`)
-    .get(req.user.id).cnt;
+  const unreadNotifications = unreadNotificationCount(req.user.id);
+  const planningSummary = req.user.role === 'teacher'
+    ? db.prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM planning_groups) AS group_count,
+           (SELECT COUNT(*) FROM plans WHERE status = 'active') AS active_plan_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'planned') AS planned_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'done') AS executed_count,
+           (SELECT COUNT(*) FROM schedule_plans WHERE status = 'postponed') AS postponed_count,
+           (SELECT COUNT(*) FROM schedule_plans) AS schedule_total`
+      ).get()
+    : null;
+  const upcomingSchedule = req.user.role === 'teacher'
+    ? db.prepare(
+        `SELECT p.*, c.name AS circle_name, g.title AS planning_title
+           FROM schedule_plans p
+           LEFT JOIN circles c ON c.id = p.circle_id
+           LEFT JOIN planning_groups g ON g.id = p.planning_group_id
+          WHERE p.status = 'planned' AND p.date >= ?
+          ORDER BY p.date ASC, p.id ASC LIMIT 5`
+      ).all(today)
+    : [];
   res.json({
     today,
     role: req.user.role,
+    planningSummary,
+    upcomingSchedule,
     kpis: {
       studentCount,
       circleCount,
@@ -1348,10 +1419,12 @@ router.get('/plans', requireAuth, (req, res) => {
   const { sql: idsSql, params: idsParams } = inClause(ids);
   const rows = db
     .prepare(
-      `SELECT p.*, s.full_name AS student_name, c.name AS circle_name
+      `SELECT p.*, s.full_name AS student_name, c.name AS circle_name,
+              g.title AS planning_title
        FROM plans p
        JOIN students s ON s.id = p.student_id
        LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN planning_groups g ON g.id = p.planning_group_id
        WHERE p.student_id IN ${idsSql}
        ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, p.id DESC`
     )
@@ -1474,6 +1547,8 @@ function readSchedulePlan(body) {
     participants_count: count(body.participants_count),
     status: body.status || 'planned',
     notes: text(body.notes),
+    planning_group_id: body.planning_group_id ? Number(body.planning_group_id) : null,
+    executed_at: text(body.executed_at) || null,
   };
   const validCount = (n) => n === null || (Number.isInteger(n) && n >= 0);
   const valid =
@@ -1484,6 +1559,8 @@ function readSchedulePlan(body) {
     /^\d{4}-\d{2}-\d{2}$/.test(plan.date) &&
     validCount(plan.target_count) &&
     validCount(plan.participants_count) &&
+    (!plan.executed_at || /^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$/.test(plan.executed_at)) &&
+    (plan.planning_group_id === null || db.prepare(`SELECT id FROM planning_groups WHERE id = ?`).get(plan.planning_group_id)) &&
     (plan.circle_id === null || db.prepare(`SELECT id FROM circles WHERE id = ?`).get(plan.circle_id));
   return valid ? plan : null;
 }
@@ -1494,9 +1571,13 @@ router.get('/schedule-plans', requireAuth, requireRole('teacher'), (_req, res) =
   res.json(
     db
       .prepare(
-        `SELECT p.*, c.name AS circle_name FROM schedule_plans p
-         LEFT JOIN circles c ON c.id = p.circle_id
-         ORDER BY p.date DESC, p.id DESC`
+        `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
+                s.full_name AS student_name
+           FROM schedule_plans p
+           LEFT JOIN circles c ON c.id = p.circle_id
+           LEFT JOIN planning_groups g ON g.id = p.planning_group_id
+           LEFT JOIN students s ON s.id = g.student_id
+          ORDER BY p.date DESC, p.id DESC`
       )
       .all()
   );
@@ -1505,6 +1586,9 @@ router.get('/schedule-plans', requireAuth, requireRole('teacher'), (_req, res) =
 router.post('/schedule-plans', requireAuth, requireRole('teacher'), (req, res) => {
   const plan = readSchedulePlan(req.body || {});
   if (!plan) return res.status(400).json({ error: SCHEDULE_ERROR });
+  plan.executed_at = plan.status === 'done'
+    ? (plan.executed_at || `${plan.date} 00:00:00`)
+    : null;
   const columns = Object.keys(plan);
   const result = db
     .prepare(`INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
@@ -1540,39 +1624,290 @@ router.put('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res
   if (!existing) return res.status(404).json({ error: 'الخطة غير موجودة' });
   const plan = readSchedulePlan({ ...existing, ...req.body });
   if (!plan) return res.status(400).json({ error: SCHEDULE_ERROR });
+  plan.executed_at = plan.status === 'done'
+    ? (plan.executed_at || existing.executed_at || `${plan.date} 00:00:00`)
+    : null;
   const columns = Object.keys(plan);
-  db.prepare(`UPDATE schedule_plans SET ${columns.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`).run(
-    ...Object.values(plan),
-    existing.id
-  );
-  const students = plan.circle_id
-    ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(plan.circle_id)
-    : db.prepare(`SELECT id FROM students`).all();
-  students.forEach((student) => {
-    notifyStudent(
-      student.id,
-      'تم تحديث جدول الدروس والأنشطة',
-      `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
-      'activity',
-      { dedupeKey: `schedule:${existing.id}:update:${plan.date}:${plan.place}:student:${student.id}` }
-    );
-    notifyParent(
-      student.id,
-      'تم تحديث خطة الدروس والأنشطة',
-      `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
-      'activity',
-      { dedupeKey: `schedule:${existing.id}:update:${plan.date}:${plan.place}:parent:${student.id}` }
-    );
-  });
-  notifyTeachers('تصحيح: تحديث خطة الدروس والأنشطة',
-    `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
-    { category: 'activity', eventType: 'schedule_correction', dedupeKey: `schedule:${existing.id}:correction:${plan.date}:${plan.place}:teachers`, excludeUserId: req.user.id, isCorrection: true });
+  db.prepare(
+    `UPDATE schedule_plans
+        SET ${columns.map((c) => `${c} = ?`).join(', ')}, updated_at = datetime('now')
+      WHERE id = ?`
+  ).run(...Object.values(plan), existing.id);
+
+  // Execution bookkeeping (status/participants/notes) must not spam families
+  // with a "correction". Notify only when what/where/when actually changes.
+  const scheduleChanged = ['kind', 'circle_id', 'title', 'date', 'place']
+    .some((key) => String(existing[key] ?? '') !== String(plan[key] ?? ''));
+  if (scheduleChanged) {
+    const version = hashPayload({
+      kind: plan.kind, circle: plan.circle_id, title: plan.title,
+      date: plan.date, place: plan.place,
+    }).slice(0, 12);
+    const students = plan.circle_id
+      ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(plan.circle_id)
+      : db.prepare(`SELECT id FROM students`).all();
+    students.forEach((student) => {
+      notifyStudent(
+        student.id,
+        'تم تحديث جدول الدروس والأنشطة',
+        `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
+        'activity',
+        { dedupeKey: `schedule:${existing.id}:update:${version}:student:${student.id}` }
+      );
+      notifyParent(
+        student.id,
+        'تم تحديث خطة الدروس والأنشطة',
+        `${plan.title} — الموعد الجديد: ${plan.date}، المكان: ${plan.place}.`,
+        'activity',
+        { dedupeKey: `schedule:${existing.id}:update:${version}:parent:${student.id}` }
+      );
+    });
+    notifyTeachers('تصحيح: تحديث خطة الدروس والأنشطة',
+      `${plan.title} — الموعد: ${plan.date}، المكان: ${plan.place}.`,
+      { category: 'activity', eventType: 'schedule_correction', dedupeKey: `schedule:${existing.id}:correction:${version}:teachers`, excludeUserId: req.user.id, isCorrection: true });
+  }
   res.json({ id: existing.id, ...plan });
 });
 
 router.delete('/schedule-plans/:id', requireAuth, requireRole('teacher'), (req, res) => {
   db.prepare(`DELETE FROM schedule_plans WHERE id = ?`).run(req.params.id);
   res.json({ ok: true });
+});
+
+// ==========================================
+// UNIFIED PLANNING + EXECUTED (التخطيط والمنفذ)
+// ==========================================
+
+function planningPayload(req) {
+  const ids = getAccessibleStudentIds(req.user);
+  const { sql: idsSql, params: idsParams } = inClause(ids);
+  const plans = db.prepare(
+    `SELECT p.*, s.full_name AS student_name, c.name AS circle_name,
+            g.title AS planning_title
+       FROM plans p
+       JOIN students s ON s.id = p.student_id
+       LEFT JOIN circles c ON c.id = s.circle_id
+       LEFT JOIN planning_groups g ON g.id = p.planning_group_id
+      WHERE p.student_id IN ${idsSql}
+      ORDER BY CASE p.status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, p.id DESC`
+  ).all(...idsParams);
+  const schedulePlans = req.user.role === 'teacher'
+    ? db.prepare(
+        `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
+                s.full_name AS student_name
+           FROM schedule_plans p
+           LEFT JOIN circles c ON c.id = p.circle_id
+           LEFT JOIN planning_groups g ON g.id = p.planning_group_id
+           LEFT JOIN students s ON s.id = g.student_id
+          ORDER BY p.date DESC, p.id DESC`
+      ).all()
+    : [];
+  const groups = db.prepare(
+    `SELECT g.*, s.full_name AS student_name, c.name AS circle_name,
+            (SELECT COUNT(*) FROM plans p WHERE p.planning_group_id = g.id) AS plan_count,
+            (SELECT COUNT(*) FROM schedule_plans sp WHERE sp.planning_group_id = g.id) AS schedule_count,
+            (SELECT COUNT(*) FROM schedule_plans sp
+              WHERE sp.planning_group_id = g.id AND sp.status = 'done') AS executed_count
+       FROM planning_groups g
+       LEFT JOIN students s ON s.id = g.student_id
+       LEFT JOIN circles c ON c.id = g.circle_id
+      WHERE (? = 'teacher' OR g.student_id IN ${idsSql})
+      ORDER BY g.created_at DESC, g.id DESC`
+  ).all(req.user.role, ...idsParams);
+  return {
+    groups,
+    plans,
+    schedule_plans: schedulePlans,
+    summary: {
+      hifz: plans.filter((p) => p.type === 'hifz').length,
+      revision: plans.filter((p) => p.type === 'revision').length,
+      lessons: schedulePlans.filter((p) => p.kind === 'lesson').length,
+      activities: schedulePlans.filter((p) => p.kind === 'activity').length,
+      executed: schedulePlans.filter((p) => p.status === 'done').length,
+      planned: schedulePlans.filter((p) => p.status === 'planned').length,
+    },
+  };
+}
+
+router.get('/planning', requireAuth, (req, res) => {
+  res.json(planningPayload(req));
+});
+
+router.post('/planning', requireAuth, requireRole('teacher'), (req, res) => {
+  const body = req.body || {};
+  const enabled = (section) => Boolean(section && section.enabled !== false && Object.keys(section).length);
+  const sections = {
+    hifz: enabled(body.hifz) ? body.hifz : null,
+    revision: enabled(body.revision) ? body.revision : null,
+    lesson: enabled(body.lesson) ? body.lesson : null,
+    activity: enabled(body.activity) ? body.activity : null,
+  };
+  if (!Object.values(sections).some(Boolean)) {
+    return res.status(400).json({ error: 'فعّل قسمًا واحدًا على الأقل من التخطيط' });
+  }
+  const studentId = body.student_id ? Number(body.student_id) : null;
+  const circleId = body.circle_id ? Number(body.circle_id) : null;
+  const student = studentId
+    ? db.prepare(`SELECT id, full_name, circle_id FROM students WHERE id = ?`).get(studentId)
+    : null;
+  if ((sections.hifz || sections.revision) && !student) {
+    return res.status(400).json({ error: 'اختر الطالب لخطة الحفظ أو المراجعة' });
+  }
+  if (circleId && !db.prepare(`SELECT id FROM circles WHERE id = ?`).get(circleId)) {
+    return res.status(400).json({ error: 'الحلقة غير موجودة' });
+  }
+
+  const readStudyPlan = (section, type) => {
+    if (!section) return null;
+    const plan = {
+      title: String(section.title || '').trim(),
+      type,
+      surah_from: String(section.surah_from || '').trim(),
+      surah_to: String(section.surah_to || '').trim(),
+      daily_target: String(section.daily_target || '').trim(),
+      start_date: String(section.start_date || getToday()).trim(),
+      end_date: String(section.end_date || getToday()).trim(),
+      notes: String(section.notes || '').trim(),
+    };
+    const valid = plan.title && plan.surah_from && plan.surah_to && plan.daily_target &&
+      /^\d{4}-\d{2}-\d{2}$/.test(plan.start_date) &&
+      /^\d{4}-\d{2}-\d{2}$/.test(plan.end_date) &&
+      plan.end_date >= plan.start_date;
+    return valid ? plan : false;
+  };
+  const hifz = readStudyPlan(sections.hifz, 'hifz');
+  const revision = readStudyPlan(sections.revision, 'revision');
+  if (hifz === false || revision === false) {
+    return res.status(400).json({ error: 'أكمل عنوان الحفظ/المراجعة والنطاق والهدف اليومي والتواريخ' });
+  }
+  const effectiveCircleId = circleId || student?.circle_id || null;
+  const lesson = sections.lesson
+    ? readSchedulePlan({ ...sections.lesson, kind: 'lesson', circle_id: sections.lesson.circle_id || effectiveCircleId })
+    : null;
+  const activity = sections.activity
+    ? readSchedulePlan({ ...sections.activity, kind: 'activity', circle_id: sections.activity.circle_id || effectiveCircleId })
+    : null;
+  if ((sections.lesson && !lesson) || (sections.activity && !activity)) {
+    return res.status(400).json({ error: SCHEDULE_ERROR });
+  }
+
+  let groupId;
+  const createdPlans = [];
+  const createdSchedule = [];
+  db.exec('BEGIN');
+  try {
+    const group = db.prepare(
+      `INSERT INTO planning_groups (title, student_id, circle_id, created_by)
+       VALUES (?, ?, ?, ?)`
+    ).run(
+      String(body.title || hifz?.title || revision?.title || lesson?.title || activity?.title || 'خطة جديدة').trim(),
+      studentId,
+      effectiveCircleId,
+      req.user.id
+    );
+    groupId = Number(group.lastInsertRowid);
+    [hifz, revision].filter(Boolean).forEach((plan) => {
+      const result = db.prepare(
+        `INSERT INTO plans
+           (student_id, title, type, surah_from, surah_to, daily_target,
+            start_date, end_date, progress_percent, status, notes, created_by, planning_group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'active', ?, ?, ?)`
+      ).run(studentId, plan.title, plan.type, plan.surah_from, plan.surah_to,
+        plan.daily_target, plan.start_date, plan.end_date, plan.notes, req.user.id, groupId);
+      createdPlans.push(Number(result.lastInsertRowid));
+    });
+    [lesson, activity].filter(Boolean).forEach((plan) => {
+      plan.planning_group_id = groupId;
+      plan.executed_at = plan.status === 'done'
+        ? (plan.executed_at || `${plan.date} 00:00:00`)
+        : null;
+      const columns = Object.keys(plan);
+      const result = db.prepare(
+        `INSERT INTO schedule_plans (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+      ).run(...Object.values(plan));
+      createdSchedule.push(Number(result.lastInsertRowid));
+    });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+
+  // One combined, deduplicated notification instead of four separate ones.
+  const lines = [
+    hifz ? `الحفظ: ${hifz.title} (${hifz.surah_from} إلى ${hifz.surah_to}) — ${hifz.daily_target}` : '',
+    revision ? `المراجعة: ${revision.title} (${revision.surah_from} إلى ${revision.surah_to}) — ${revision.daily_target}` : '',
+    lesson ? `الدرس: ${lesson.title} — ${lesson.date}، ${lesson.place}` : '',
+    activity ? `النشاط: ${activity.title} — ${activity.date}، ${activity.place}` : '',
+  ].filter(Boolean);
+  const notifiedStudents = new Set();
+  if (studentId) notifiedStudents.add(studentId);
+  if (lesson || activity) {
+    const rows = effectiveCircleId
+      ? db.prepare(`SELECT id FROM students WHERE circle_id = ?`).all(effectiveCircleId)
+      : db.prepare(`SELECT id FROM students`).all();
+    rows.forEach((row) => notifiedStudents.add(row.id));
+  }
+  notifiedStudents.forEach((id) => {
+    notifyStudentAndParent(
+      id,
+      'خطة جديدة في التخطيط',
+      lines.join('\n'),
+      'plan',
+      {
+        dedupeKey: `planning-group:${groupId}:student:${id}`,
+        eventType: 'planning_created',
+        sourceType: 'planning_group',
+        sourceId: groupId,
+        notifyGuardianWithoutAccount: true,
+      }
+    );
+  });
+  notifyTeachers('تم إنشاء تخطيط جديد', lines.join('\n'), {
+    category: 'plan',
+    eventType: 'planning_created',
+    dedupeKey: `planning-group:${groupId}:teachers`,
+    excludeUserId: req.user.id,
+    sourceType: 'planning_group',
+    sourceId: groupId,
+  });
+
+  res.status(201).json({
+    ok: true,
+    planning_group_id: groupId,
+    plan_ids: createdPlans,
+    schedule_plan_ids: createdSchedule,
+    ...planningPayload(req),
+  });
+});
+
+router.get('/executed', requireAuth, requireRole('teacher'), (req, res) => {
+  const rows = db.prepare(
+    `SELECT p.*, c.name AS circle_name, g.title AS planning_title,
+            s.full_name AS student_name,
+            CASE WHEN p.target_count > 0 AND p.participants_count IS NOT NULL
+              THEN ROUND(100.0 * p.participants_count / p.target_count)
+              ELSE NULL END AS participation_percent
+       FROM schedule_plans p
+       LEFT JOIN circles c ON c.id = p.circle_id
+       LEFT JOIN planning_groups g ON g.id = p.planning_group_id
+       LEFT JOIN students s ON s.id = g.student_id
+      ORDER BY CASE p.status WHEN 'planned' THEN 0 WHEN 'postponed' THEN 1 WHEN 'done' THEN 2 ELSE 3 END,
+               p.date DESC, p.id DESC`
+  ).all();
+  const summary = {
+    total: rows.length,
+    planned: rows.filter((r) => r.status === 'planned').length,
+    done: rows.filter((r) => r.status === 'done').length,
+    postponed: rows.filter((r) => r.status === 'postponed').length,
+    cancelled: rows.filter((r) => r.status === 'cancelled').length,
+    lessons_done: rows.filter((r) => r.kind === 'lesson' && r.status === 'done').length,
+    activities_done: rows.filter((r) => r.kind === 'activity' && r.status === 'done').length,
+  };
+  summary.completion_percent = summary.total
+    ? Math.round((summary.done / summary.total) * 100)
+    : 0;
+  res.json({ items: rows, summary });
 });
 
 // ==========================================
@@ -2671,6 +3006,7 @@ router.get('/whatsapp-diagnostics', requireAuth, requireRole('teacher'), (_req, 
 
 router.get('/whatsapp-deliveries' , requireAuth, requireRole('teacher'), (req, res) => {
   const status = String(req.query.status || '');
+  const scope = String(req.query.scope || 'all');
   const rows = db
     .prepare(
       `SELECT w.*, COALESCE(NULLIF(w.recipient_name, ''), u.name) AS recipient_name,
@@ -2680,13 +3016,51 @@ router.get('/whatsapp-deliveries' , requireAuth, requireRole('teacher'), (req, r
        LEFT JOIN students s ON s.id = w.student_id
        WHERE (? = '' OR w.status = ?)
        ORDER BY w.created_at DESC, w.id DESC
-       LIMIT 300`
+       LIMIT 1000`
     )
     .all(status, status);
-  const stats = db.prepare(
-    `SELECT status, COUNT(*) AS count FROM whatsapp_deliveries GROUP BY status`
-  ).all();
-  res.json({ deliveries: rows, stats });
+
+  // Historical retries/duplicates remain stored, but the technical log shows
+  // one row with a count instead of repeating the same message endlessly.
+  const grouped = new Map();
+  rows.forEach((row) => {
+    const key = hashPayload({
+      phone: row.recipient_phone,
+      event: row.event_type || row.category || '',
+      title: row.title,
+      body: row.body,
+      status: row.status,
+      error: row.error_message || '',
+    }).slice(0, 24);
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, { ...row, group_key: key, duplicate_count: 1, first_created_at: row.created_at });
+    } else {
+      existing.duplicate_count += 1;
+      existing.first_created_at = row.created_at;
+      existing.attempt_count = Math.max(existing.attempt_count || 0, row.attempt_count || 0);
+    }
+  });
+  let deliveries = [...grouped.values()];
+  if (!status && scope === 'important') {
+    deliveries = deliveries.filter((row) =>
+      ['failed', 'queued', 'scheduled'].includes(row.status) ||
+      row.is_correction ||
+      ['delivery_failure', 'repeated_absence', 'report_late'].includes(row.event_type)
+    );
+    // If nothing needs attention, show the latest successful history rather
+    // than an empty log.
+    if (!deliveries.length) deliveries = [...grouped.values()].slice(0, 50);
+  }
+  const statsMap = new Map();
+  grouped.forEach((row) => statsMap.set(row.status, (statsMap.get(row.status) || 0) + 1));
+  res.json({
+    deliveries: deliveries.slice(0, 300),
+    stats: [...statsMap].map(([statusName, count]) => ({ status: statusName, count })),
+    raw_total: rows.length,
+    grouped_total: grouped.size,
+    scope,
+  });
 });
 
 router.post('/whatsapp-deliveries/:id/retry', requireAuth, requireRole('teacher'), async (req, res) => {
@@ -2805,14 +3179,21 @@ router.post('/whatsapp/webhook', (req, res) => {
 });
 
 router.get('/notifications', requireAuth, (req, res) => {
+  const state = ['unread', 'read', 'all'].includes(req.query.state) ? req.query.state : 'all';
+  const importantOnly = req.query.important === '1' || state === 'unread';
   const rows = db
     .prepare(
       `SELECT * FROM notifications
-       WHERE user_id = ? AND send_at <= datetime('now')
-       ORDER BY created_at DESC, id DESC LIMIT 100`
+        WHERE user_id = ? AND send_at <= datetime('now')
+          AND (? = 'all' OR (? = 'unread' AND is_read = 0) OR (? = 'read' AND is_read = 1))
+        ORDER BY is_read ASC, created_at DESC, id DESC LIMIT 500`
     )
-    .all(req.user.id);
-  res.json(rows);
+    .all(req.user.id, state, state, state);
+  let grouped = groupNotifications(rows);
+  if (importantOnly) grouped = grouped.filter((row) => row.is_important);
+  if (state === 'unread') grouped = grouped.filter((row) => !row.is_read);
+  if (state === 'read') grouped = grouped.filter((row) => row.is_read);
+  res.json(grouped.slice(0, 200));
 });
 
 router.get('/notification-preferences', requireAuth, (req, res) => {
@@ -2986,16 +3367,29 @@ router.post('/notifications/send', requireAuth, requireRole('teacher'), (req, re
 });
 
 router.post('/notifications/read-all', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user.id);
-  res.json({ ok: true });
+  const result = db.prepare(
+    `UPDATE notifications
+        SET is_read = 1, read_at = COALESCE(read_at, datetime('now'))
+      WHERE user_id = ? AND is_read = 0 AND send_at <= datetime('now')`
+  ).run(req.user.id);
+  res.json({ ok: true, updated: result.changes, unread: unreadNotificationCount(req.user.id) });
 });
 
 router.post('/notifications/:id/read', requireAuth, (req, res) => {
-  db.prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`).run(
-    req.params.id,
-    req.user.id
-  );
-  res.json({ ok: true });
+  const row = db.prepare(
+    `SELECT * FROM notifications WHERE id = ? AND user_id = ?`
+  ).get(Number(req.params.id), req.user.id);
+  if (!row) return res.status(404).json({ error: 'الرسالة غير موجودة' });
+  // Mark every historical exact copy read so the same message cannot return
+  // to the unread list through an older duplicate row.
+  const result = db.prepare(
+    `UPDATE notifications
+        SET is_read = 1, read_at = COALESCE(read_at, datetime('now'))
+      WHERE user_id = ? AND title = ? AND body = ? AND category = ?
+        AND COALESCE(source_type, '') = COALESCE(?, '')
+        AND COALESCE(source_id, -1) = COALESCE(?, -1)`
+  ).run(req.user.id, row.title, row.body, row.category, row.source_type || '', row.source_id);
+  res.json({ ok: true, updated: result.changes, unread: unreadNotificationCount(req.user.id) });
 });
 
 module.exports = router;

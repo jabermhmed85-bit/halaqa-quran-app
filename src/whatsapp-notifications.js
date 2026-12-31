@@ -486,21 +486,38 @@ function createNotification(userId, title, body, category = 'general', options =
   if (!userId) return null;
   if (!isCategoryEnabled(userId, category)) return null;
 
-  const dedupeKey = options.dedupeKey || options.idempotencyKey ? String(options.dedupeKey || options.idempotencyKey) : '';
-  if (dedupeKey) {
-    const exists = db.prepare(`SELECT 1 FROM notification_dispatches WHERE user_id = ? AND dedupe_key = ?`).get(userId, dedupeKey);
-    if (exists) return null;
-  }
+  // Every event gets a stable identity. Callers normally provide one; when
+  // they do not, source + content prevents a retry/double-submit from
+  // creating the same message again. A genuinely changed correction has a
+  // different body (or explicit versioned key) and is still delivered.
+  const explicitKey = options.dedupeKey || options.idempotencyKey;
+  const dedupeKey = explicitKey
+    ? String(explicitKey)
+    : `auto:${hashPayload({
+        category,
+        title: String(title),
+        body: String(body),
+        sourceType: options.sourceType || options.eventType || '',
+        sourceId: options.sourceId || null,
+        studentId: options.studentId || null,
+        sendAt: options.sendAt || null,
+      }).slice(0, 40)}`;
+  const dispatched = db.prepare(
+    `SELECT 1 FROM notification_dispatches WHERE user_id = ? AND dedupe_key = ?`
+  ).get(userId, dedupeKey);
+  if (dispatched) return null;
 
-  const settings = getNotificationSettings();
   const user = db.prepare(`SELECT role FROM users WHERE id = ?`).get(userId);
   const role = options.role || user?.role || '';
   const now = options.now ? new Date(options.now) : new Date();
   const sendAt = options.sendAt ? new Date(options.sendAt) : null;
 
+  // The unique (user_id, dedupe_key) index makes this atomic: concurrent
+  // retries cannot both insert a notification or queue WhatsApp delivery.
   const notification = db.prepare(
-    `INSERT INTO notifications (user_id, title, body, category, send_at, source_type, source_id)
-     VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?)`
+    `INSERT OR IGNORE INTO notifications
+       (user_id, title, body, category, send_at, source_type, source_id, dedupe_key)
+     VALUES (?, ?, ?, ?, COALESCE(?, datetime('now')), ?, ?, ?)`
   ).run(
     userId,
     title,
@@ -508,13 +525,14 @@ function createNotification(userId, title, body, category = 'general', options =
     category,
     sendAt ? sqliteDateTime(sendAt) : null,
     options.sourceType || options.eventType || '',
-    options.sourceId ? Number(options.sourceId) : null
+    options.sourceId ? Number(options.sourceId) : null,
+    dedupeKey
   );
+  if (!notification.changes) return null;
   const notificationId = Number(notification.lastInsertRowid);
-
-  if (dedupeKey) {
-    db.prepare(`INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`).run(userId, dedupeKey);
-  }
+  db.prepare(
+    `INSERT OR IGNORE INTO notification_dispatches (user_id, dedupe_key) VALUES (?, ?)`
+  ).run(userId, dedupeKey);
 
   if (!options.skipWhatsApp) {
     queueWhatsAppDelivery({

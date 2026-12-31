@@ -31,6 +31,10 @@ export async function renderMessagesView(container, ctx) {
   let deliveryStats = [];
   let recipients = { users: [], guardians: [] };
   let diagnostics = null;
+  let deliveryScope = 'important';
+  let deliveryStatus = '';
+  let messageState = 'unread';
+  let messageLog = [];
 
   async function loadAll() {
     preferences = await api.get('/notification-preferences');
@@ -38,11 +42,19 @@ export async function renderMessagesView(container, ctx) {
     centerPhone = center.phone || '';
     apiConfigured = Boolean(center.api_configured);
     if (user.role === 'teacher') {
-      const deliveryResult = await api.get('/whatsapp-deliveries');
+      const query = new URLSearchParams({ scope: deliveryScope });
+      if (deliveryStatus) query.set('status', deliveryStatus);
+      const [deliveryResult, recipientResult, diagnosticResult, notifications] = await Promise.all([
+        api.get(`/whatsapp-deliveries?${query}`),
+        api.get('/whatsapp-recipients'),
+        api.get('/whatsapp-diagnostics'),
+        api.get(`/notifications?state=${messageState}${messageState === 'unread' ? '&important=1' : ''}`),
+      ]);
       deliveries = deliveryResult.deliveries || deliveryResult;
       deliveryStats = deliveryResult.stats || [];
-      recipients = await api.get('/whatsapp-recipients');
-      diagnostics = await api.get('/whatsapp-diagnostics');
+      recipients = recipientResult;
+      diagnostics = diagnosticResult;
+      messageLog = notifications;
     }
   }
 
@@ -110,42 +122,96 @@ export async function renderMessagesView(container, ctx) {
     `;
   }
 
+  function renderMessageLog() {
+    const labels = { unread: 'غير المقروءة', read: 'المقروءة', all: 'كل السجل' };
+    return `
+      <div class="message-log-toolbar">
+        <div class="view-tabs compact-tabs">
+          ${Object.entries(labels).map(([value, label]) =>
+            `<button type="button" class="view-tab ${messageState === value ? 'active' : ''}" data-message-state="${value}">${label}</button>`).join('')}
+        </div>
+        ${messageState === 'unread' && messageLog.length
+          ? '<button type="button" class="btn btn-secondary btn-sm" id="mark-all-read">تعليم الكل كمقروء</button>' : ''}
+      </div>
+      <p class="section-desc">تظهر الرسائل المهمة فقط في غير المقروءة، وتُجمع النسخ المكررة في رسالة واحدة. قراءتها تزيلها فورًا من غير المقروءة وتبقى في السجل.</p>
+      ${messageLog.length ? `<div class="message-log-list">
+        ${messageLog.map((item) => `
+          <article class="message-log-item ${item.is_read ? 'is-read' : 'is-unread'}">
+            <div>
+              <div class="badge-row">
+                <span class="badge ${item.is_read ? 'badge-neutral' : 'badge-warning'}">${item.is_read ? 'مقروءة' : 'غير مقروءة'}</span>
+                ${item.duplicate_count > 1 ? `<span class="badge badge-info">مكررة ${item.duplicate_count} مرات — معروضة مرة واحدة</span>` : ''}
+              </div>
+              <strong>${escapeHtml(item.title)}</strong>
+              <p>${escapeHtml(item.body)}</p>
+              <small>${escapeHtml(formatDateAr(item.created_at))}${item.read_at ? ` • قُرئت ${escapeHtml(formatDateAr(item.read_at))}` : ''}</small>
+            </div>
+            ${item.is_read ? '' : `<button type="button" class="btn btn-primary btn-sm" data-mark-read="${item.id}">تعليم كمقروءة</button>`}
+          </article>`).join('')}
+      </div>` : `<div class="empty-state"><h4>${messageState === 'unread' ? 'لا توجد رسائل مهمة غير مقروءة' : 'لا توجد رسائل في هذا القسم'}</h4></div>`}
+    `;
+  }
+
   function renderDeliveries() {
     if (user.role !== 'teacher') return '';
     return `
-      <div class="card">
-        <div class="card-header"><div>السجل التقني لإرسال واتساب</div></div>
+      <div class="card technical-log-card">
+        <div class="card-header">
+          <div><h3 class="card-title">السجل التقني والرسائل</h3><p class="card-subtitle">المهم أولًا، والتكرارات مجمعة دون حذف السجل الأصلي</p></div>
+        </div>
         ${diagnostics ? `<div class="account-message ${diagnostics.api_configured && !diagnostics.dry_run ? '' : 'is-error'}">
-          حالة الربط: ${diagnostics.api_configured ? 'مفاتيح WhatsApp Business API مضبوطة' : 'مفاتيح WhatsApp Business API غير مكتملة'}
-          ${diagnostics.dry_run ? '، ووضع التجربة الجافة مفعّل فلن تصل رسائل حقيقية' : ''}.
-          نوع الرقم المرسل: ${diagnostics.sender_type === 'test' ? 'تجريبي من Meta؛ لا يصل إلا لأرقام اختبار مسجلة' : diagnostics.sender_type === 'production' ? 'إنتاجي' : 'غير مؤكد في متغيرات Railway'}.
+          حالة الربط: ${diagnostics.api_configured ? 'إرسال واتساب مضبوط' : 'إرسال واتساب غير مكتمل'}
+          ${diagnostics.provider === 'unlimited' ? ' عبر المزود المجاني Unlimited Messaging' : ' عبر WhatsApp Business API'}.
+          ${diagnostics.dry_run ? 'وضع التجربة الجافة مفعّل فلن تصل رسائل حقيقية. ' : ''}
           توقيت الإرسال: ${escapeHtml(diagnostics.time_zone || 'Asia/Aden')}.
-          الإشعارات مباشرة عند الحفظ للطالب وولي الأمر والمعلم والإدارة.
-          القوالب المعتمدة: ${Object.values(diagnostics.templates_configured || {}).some(Boolean) ? 'مضبوطة لبعض الفئات' : 'غير مضبوطة؛ الرسائل النصية خارج نافذة 24 ساعة قد تُرفض'}.
+          الإشعارات مباشرة عند الحفظ، ومنع التكرار مفعّل لكل حدث.
           <br>${escapeHtml(diagnostics.production_note || '')}
         </div>` : ''}
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">${deliveryStats.map((item) => `<span class="badge badge-neutral">${statusLabel(item.status)}: ${item.count}</span>`).join('')}</div>
-        ${deliveries.length ? `
-          <div style="overflow-x:auto">
-            <table class="table">
-              <thead><tr><th>المستلم</th><th>الرقم</th><th>النوع</th><th>الرسالة</th><th>الحالة</th><th>سبب/رمز الخطأ</th><th>الأوقات والمحاولات</th><th>إجراء</th></tr></thead>
-              <tbody>
-                ${deliveries.map((item) => `
-                  <tr>
-                    <td>${escapeHtml(item.recipient_name || '—')}</td>
-                    <td dir="ltr">${escapeHtml(item.recipient_phone)}</td>
-                    <td>${escapeHtml(item.event_type || item.category || 'عام')}${item.student_name ? `<br><small>${escapeHtml(item.student_name)}</small>` : ''}</td>
-                    <td><strong>${escapeHtml(item.title)}</strong><br>${escapeHtml(item.body)}</td>
-                    <td><span class="badge ${item.status === 'failed' ? 'badge-warning' : item.status === 'delivered' || item.status === 'read' ? 'badge-success' : 'badge-info'}">${statusLabel(item.status)}</span></td>
-                    <td>${item.error_message ? escapeHtml(item.error_message) : '—'}${item.provider_error_code ? `<br><small>رمز خطأ واتساب: ${escapeHtml(item.provider_error_code)}${item.provider_error_subcode ? `/${escapeHtml(item.provider_error_subcode)}` : ''}</small>` : ''}</td>
-                    <td><small>أُنشئت: ${escapeHtml(formatDateAr(item.created_at))}${item.scheduled_for ? `<br>مجدولة: ${escapeHtml(formatDateAr(item.scheduled_for))}` : ''}${item.accepted_at ? `<br>قبول الطلب: ${escapeHtml(formatDateAr(item.accepted_at))}` : ''}${item.delivered_at ? `<br>التسليم: ${escapeHtml(formatDateAr(item.delivered_at))}` : ''}${item.failed_at ? `<br>الفشل: ${escapeHtml(formatDateAr(item.failed_at))}` : ''}<br>المحاولات: ${item.attempt_count || 0}</small></td>
-                    <td>${item.status === 'failed' ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-delivery="${item.id}">إعادة إرسال</button>` : ''}</td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
+
+        <section class="technical-log-section">
+          <h4>رسائل المنصة</h4>
+          ${renderMessageLog()}
+        </section>
+
+        <section class="technical-log-section">
+          <div class="technical-log-heading">
+            <h4>سجل إرسال واتساب</h4>
+            <div class="technical-log-filters">
+              <select class="form-control" id="delivery-scope" aria-label="نطاق السجل">
+                <option value="important" ${deliveryScope === 'important' ? 'selected' : ''}>المهم فقط</option>
+                <option value="all" ${deliveryScope === 'all' ? 'selected' : ''}>كل السجل</option>
+              </select>
+              <select class="form-control" id="delivery-status" aria-label="حالة الإرسال">
+                <option value="" ${deliveryStatus === '' ? 'selected' : ''}>كل الحالات</option>
+                ${['failed', 'queued', 'scheduled', 'sent', 'delivered', 'read', 'skipped'].map((status) =>
+                  `<option value="${status}" ${deliveryStatus === status ? 'selected' : ''}>${statusLabel(status)}</option>`).join('')}
+              </select>
+            </div>
           </div>
-        ` : '<div class="empty-state"><h4>لا توجد رسائل واتساب بعد</h4></div>'}
+          <div class="badge-row delivery-stats">${deliveryStats.map((item) =>
+            `<span class="badge badge-neutral">${statusLabel(item.status)}: ${item.count}</span>`).join('')}</div>
+          ${deliveries.length ? `
+            <div class="table-wrap responsive-table-wrap">
+              <table class="table responsive-table">
+                <thead><tr><th>المستلم</th><th>النوع</th><th>الرسالة</th><th>الحالة</th><th>الخطأ</th><th>الأوقات</th><th>إجراء</th></tr></thead>
+                <tbody>
+                  ${deliveries.map((item) => `
+                    <tr>
+                      <td data-label="المستلم">${escapeHtml(item.recipient_name || '—')}<small dir="ltr">${escapeHtml(item.recipient_phone)}</small></td>
+                      <td data-label="النوع">${escapeHtml(item.event_type || item.category || 'عام')}${item.student_name ? `<small>${escapeHtml(item.student_name)}</small>` : ''}</td>
+                      <td data-label="الرسالة"><strong>${escapeHtml(item.title)}</strong><p>${escapeHtml(item.body)}</p>
+                        ${item.duplicate_count > 1 ? `<span class="badge badge-info">مكررة ${item.duplicate_count} مرات — معروضة مرة واحدة</span>` : ''}</td>
+                      <td data-label="الحالة"><span class="badge ${item.status === 'failed' ? 'badge-warning' : item.status === 'delivered' || item.status === 'read' ? 'badge-success' : 'badge-info'}">${statusLabel(item.status)}</span></td>
+                      <td data-label="الخطأ">${item.error_message ? escapeHtml(item.error_message) : '—'}${item.provider_error_code ? `<small>رمز الخطأ: ${escapeHtml(item.provider_error_code)}</small>` : ''}</td>
+                      <td data-label="الأوقات"><small>أُنشئت: ${escapeHtml(formatDateAr(item.created_at))}${item.scheduled_for ? `<br>مجدولة: ${escapeHtml(formatDateAr(item.scheduled_for))}` : ''}${item.delivered_at ? `<br>التسليم: ${escapeHtml(formatDateAr(item.delivered_at))}` : ''}${item.failed_at ? `<br>الفشل: ${escapeHtml(formatDateAr(item.failed_at))}` : ''}<br>المحاولات: ${item.attempt_count || 0}</small></td>
+                      <td data-label="إجراء">${item.status === 'failed' ? `<button type="button" class="btn btn-secondary btn-sm" data-retry-delivery="${item.id}">إعادة إرسال</button>` : ''}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : '<div class="empty-state"><h4>لا توجد رسائل مطابقة</h4></div>'}
+        </section>
       </div>
     `;
   }
@@ -237,7 +303,7 @@ export async function renderMessagesView(container, ctx) {
           body: form.get('body'),
           category: 'admin',
           send_at: form.get('send_at') || undefined,
-          idempotency_key: crypto.randomUUID(),
+          idempotency_key: `broadcast:${audience}:${form.get('circle_id') || ''}:${form.get('send_at') || ''}:${String(form.get('title') || '').trim()}:${String(form.get('body') || '').trim()}`,
         });
         await loadAll();
         render();
@@ -300,6 +366,40 @@ export async function renderMessagesView(container, ctx) {
         render();
         showToast('تم حفظ تفضيلات واتساب');
       } catch (error) { showToast(error.message, 'error'); }
+    });
+    container.querySelectorAll('[data-message-state]').forEach((button) =>
+      button.addEventListener('click', async () => {
+        messageState = button.dataset.messageState;
+        await loadAll();
+        render();
+      }));
+    container.querySelectorAll('[data-mark-read]').forEach((button) =>
+      button.addEventListener('click', async () => {
+        button.disabled = true;
+        try {
+          await api.post(`/notifications/${button.dataset.markRead}/read`);
+          messageLog = messageLog.filter((item) => item.id !== Number(button.dataset.markRead));
+          render();
+          showToast('أُزيلت من غير المقروءة وبقيت في السجل');
+        } catch (error) { showToast(error.message, 'error'); button.disabled = false; }
+      }));
+    container.querySelector('#mark-all-read')?.addEventListener('click', async () => {
+      try {
+        await api.post('/notifications/read-all');
+        messageLog = [];
+        render();
+        showToast('تم تعليم الرسائل كمقروءة');
+      } catch (error) { showToast(error.message, 'error'); }
+    });
+    container.querySelector('#delivery-scope')?.addEventListener('change', async (event) => {
+      deliveryScope = event.target.value;
+      await loadAll();
+      render();
+    });
+    container.querySelector('#delivery-status')?.addEventListener('change', async (event) => {
+      deliveryStatus = event.target.value;
+      await loadAll();
+      render();
     });
     const audienceSelect = container.querySelector('[name="audience"]');
     audienceSelect?.addEventListener('change', async (event) => {
